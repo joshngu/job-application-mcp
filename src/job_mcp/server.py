@@ -8,7 +8,7 @@ import re
 import shutil
 import sys
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator, Literal
 
@@ -22,7 +22,10 @@ logging.basicConfig(stream=sys.stderr, level=logging.INFO)  # stdout is the MCP 
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
 Source = Literal["greenhouse", "lever", "ashby", "workday"]
-DONE_STATUSES = {"submitted", "skipped", "interviewing", "rejected", "offer"}
+DONE_STATUSES = {"submitted", "assessment", "skipped", "interviewing", "rejected", "offer"}
+Status = Literal["drafted", "filled", "submitted", "assessment", "interviewing", "rejected",
+                 "offer", "skipped"]
+FOLLOW_UP_DAYS = 14  # submitted with no news for this long: worth a follow-up
 
 
 @asynccontextmanager
@@ -41,7 +44,10 @@ mcp = MCPServer(
         "rank_jobs -> get_job (read it, write a tailored cover letter) -> open_application -> "
         "fill_application. Never pass submit=true without the user explicitly approving that "
         "specific application. Never invent facts about the candidate in answers or cover letters; "
-        "ask the user when a required question can't be answered from the profile."
+        "ask the user when a required question can't be answered from the profile. "
+        "Tracking: record applications made anywhere with log_application, and keep statuses "
+        "current from the user's email with the sync_applications_from_email prompt. Email is "
+        "read-only: never send, draft, reply to, label, archive or delete messages."
     ),
     lifespan=lifespan,
 )
@@ -371,7 +377,7 @@ async def fill_application(job_id: str, answers: dict[str, Any] | None = None,
     profile = _profile_with_resume(resume_path)
     result = await applier.fill_form(job, profile, answers, cover_letter, submit)
     status = "submitted" if result["submitted"] else "filled"
-    db.upsert_application(job_id, status, cover_letter=cover_letter, answers=answers,
+    db.upsert_application(job_id, status, source="tool", cover_letter=cover_letter, answers=answers,
                           resume_path=profile.get("resume_path"))
     result["status"] = status
     result["resume_attached"] = profile.get("resume_path")
@@ -399,20 +405,93 @@ async def close_application(job_id: str) -> dict[str, Any]:
 # --------------------------------------------------------------- tracking
 
 @mcp.tool()
-def update_application(job_id: str, status: Literal[
-        "drafted", "filled", "submitted", "skipped", "interviewing", "rejected", "offer"],
-        notes: str | None = None) -> dict[str, Any] | None:
+def update_application(job_id: str, status: Status, notes: str | None = None,
+                       at: str | None = None, source: Literal["user", "email"] = "user",
+                       evidence: str | None = None) -> dict[str, Any] | None:
     """Set an application's status (e.g. 'submitted' after the user clicks submit,
-    'skipped' to hide a job from rankings)."""
+    'skipped' to hide a job from rankings).
+
+    at: when it happened (ISO date or datetime; default now), e.g. an email's date.
+    source='email' for changes read from the user's email: those never move a status
+    backwards (rejections and offers always apply). evidence: what showed it, e.g.
+    'gmail:<message id> | <subject>'; the same evidence is never recorded twice."""
     _require_job(job_id)
-    db.upsert_application(job_id, status, notes=notes)
-    return db.get_application(job_id)
+    result = db.upsert_application(job_id, status, notes=notes, at=at, source=source,
+                                   evidence=evidence)
+    return {**(db.get_application(job_id) or {}), "result": result}
 
 
 @mcp.tool()
-def list_applications(status: str | None = None) -> list[dict[str, Any]]:
-    """List tracked applications, optionally filtered by status."""
-    return db.list_applications(status)
+def log_application(company: str, title: str, status: Status = "submitted",
+                    applied_on: str | None = None, url: str | None = None,
+                    location: str | None = None, resume_path: str | None = None,
+                    notes: str | None = None, source: Literal["user", "email"] = "user",
+                    evidence: str | None = None) -> dict[str, Any]:
+    """Record an application made anywhere: LinkedIn, a referral, a company site, a
+    Workday form, or one found in the user's email. Reuses the stored job when company
+    and title match (any source); otherwise stores it as a manual entry.
+
+    applied_on: when (ISO date; default now). For email, pass the email's date,
+    source='email' and evidence='gmail:<message id> | <subject>'."""
+    job = db.find_job_by_name(company, title)
+    job_id = job["id"] if job else db.add_manual_job(company, title, url, location)
+    result = db.upsert_application(job_id, status, notes=notes, at=applied_on, source=source,
+                                   evidence=evidence, resume_path=resume_path)
+    return {"job_id": job_id, "matched_existing_job": bool(job), **result}
+
+
+def _days_since(ts: str | None) -> int | None:
+    if not ts:
+        return None
+    try:
+        t = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if t.tzinfo is None:
+        t = t.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - t).days
+
+
+@mcp.tool()
+def list_applications(status: str | None = None, company: str | None = None) -> list[dict[str, Any]]:
+    """List tracked applications, newest activity first, optionally filtered by status
+    or company. Each has applied_on, days_since_update, and follow_up=true when it's
+    been 'submitted' with no news for 14+ days."""
+    out = []
+    for a in db.list_applications(status, company):
+        days = _days_since(a["updated_at"])
+        out.append({**a, "applied_on": (a["created_at"] or "")[:10], "days_since_update": days,
+                    "follow_up": a["status"] == "submitted" and (days or 0) >= FOLLOW_UP_DAYS})
+    return out
+
+
+@mcp.tool()
+def application_history(job_id: str) -> dict[str, Any]:
+    """Every status change for one application, oldest first, with its date, source and
+    evidence (events marked applied=false were ignored as backwards moves)."""
+    _require_job(job_id)
+    return {"application": db.get_application(job_id), "events": db.application_events(job_id)}
+
+
+@mcp.tool()
+def application_summary() -> dict[str, Any]:
+    """Pipeline overview: counts by status, how many applications got any response,
+    and the ones due a follow-up."""
+    apps = list_applications()
+    counts: dict[str, int] = {}
+    for a in apps:
+        counts[a["status"]] = counts.get(a["status"], 0) + 1
+    applied = [a for a in apps if a["status"] in ("submitted", "assessment", "interviewing",
+                                                   "rejected", "offer")]
+    heard_back = [a for a in applied if a["status"] != "submitted"]
+    return {
+        "by_status": counts,
+        "applied": len(applied),
+        "heard_back": len(heard_back),
+        "response_rate": round(len(heard_back) / len(applied), 2) if applied else None,
+        "follow_ups": [{"job_id": a["job_id"], "company": a["company"], "title": a["title"],
+                        "days_since_update": a["days_since_update"]} for a in apps if a["follow_up"]],
+    }
 
 
 # ---------------------------------------------------------------- prompts
@@ -440,6 +519,38 @@ def apply_to_best_jobs(resume_path: str, how_many: int = 5) -> str:
 5. Tell me to review the browser window. Only submit (fill_application submit=true, or I press
    the button and you call update_application status='submitted') once I approve each one.
 6. Finish with list_applications as a summary.
+"""
+
+
+@mcp.prompt()
+def sync_applications_from_email(since: str = "2026/08/01") -> str:
+    """Keep the application tracker current from the user's email (read-only)."""
+    return f"""Update my job-application tracker from my email since {since}.
+
+Rules: you may only READ email. Never send, draft, reply to, forward, label, archive,
+mark, or delete anything. Record only the company, the role, the status, the email's
+date, and "gmail:<message id> | <subject>" as evidence; don't copy message bodies.
+
+1. Search my mail after:{since} with queries like these (one at a time, all pages):
+   - "thank you for applying" OR "thanks for applying" OR "application received" OR
+     "we received your application" OR "your application to" OR "application submitted"
+   - "online assessment" OR "coding challenge" OR HackerRank OR CodeSignal OR "technical assessment"
+   - interview (schedule OR invitation OR "next steps") OR "phone screen" OR "recruiter call"
+   - "unfortunately" OR "not moving forward" OR "other candidates" OR "decided not to proceed"
+     OR "position has been filled"
+   - "offer letter" OR "pleased to offer" OR "offer of employment"
+2. For each message about MY application, work out the company, the role title (as written
+   in the email; use "Unknown role" if it isn't named) and the status:
+   submitted (confirmation) | assessment | interviewing | rejected | offer.
+   Skip job alerts, newsletters, marketing, cold recruiter outreach, "finish your
+   application" reminders, and anything you're unsure is about an application I made.
+3. Call list_applications(company=...) to find an existing application. If one matches
+   (same company, same or clearly the same role), call update_application(job_id, status,
+   at=<email date>, source="email", evidence=...). Otherwise call log_application(company,
+   title, status, applied_on=<email date>, source="email", evidence=...). A rejection or
+   assessment for a role with no confirmation email still gets logged.
+4. Finish with application_summary and a short list of what changed, plus anything you
+   skipped because you weren't sure.
 """
 
 

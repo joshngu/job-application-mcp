@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -48,17 +49,38 @@ CREATE TABLE IF NOT EXISTS applications (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+-- Every status change, with when it happened and what showed it (for example a
+-- Gmail message id and subject). Re-reading the same email adds nothing.
+CREATE TABLE IF NOT EXISTS application_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id TEXT NOT NULL REFERENCES jobs(id),
+    status TEXT NOT NULL,
+    at TEXT NOT NULL,          -- when it happened (email date for email events)
+    source TEXT NOT NULL,      -- user | tool | email
+    evidence TEXT,             -- e.g. "gmail:<id> | <subject>"
+    applied INTEGER NOT NULL,  -- 0 when ignored because it would move the status backwards
+    recorded_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS events_dedupe
+    ON application_events (job_id, status, evidence) WHERE evidence IS NOT NULL;
 """
 
 APPLICATION_STATUSES = (
     "drafted",      # packet prepared, not yet opened in browser
     "filled",       # form filled in browser, awaiting human submit
-    "submitted",    # submitted (by tool or confirmed by user)
-    "skipped",      # user decided not to apply
+    "submitted",    # submitted (by tool, the user, or a confirmation email)
+    "assessment",   # online assessment / coding challenge sent
     "interviewing",
     "rejected",
     "offer",
+    "skipped",      # user decided not to apply
 )
+# How far along each status is. Automatic updates (email, tool) only move forward,
+# so a late "thanks for applying" email can't undo "interviewing". Rejections and
+# offers always apply; the user can set anything.
+STATUS_RANK = {"skipped": -1, "drafted": 0, "filled": 1, "submitted": 2, "assessment": 3,
+               "interviewing": 4, "rejected": 5, "offer": 6}
+EVENT_SOURCES = ("user", "tool", "email")
 
 
 def now() -> str:
@@ -219,25 +241,91 @@ def active_jobs() -> list[dict[str, Any]]:
 
 def upsert_application(job_id: str, status: str, cover_letter: str | None = None,
                        answers: dict | None = None, notes: str | None = None,
-                       resume_path: str | None = None) -> None:
+                       resume_path: str | None = None, at: str | None = None,
+                       source: str = "user", evidence: str | None = None) -> dict[str, Any]:
+    """Record a status change. Returns {"status", "changed", "duplicate"}.
+
+    `at` is when it happened (default now). Non-user sources never move a status
+    backwards; the event is still kept in the history, marked not applied."""
     if status not in APPLICATION_STATUSES:
         raise ValueError(f"status must be one of {APPLICATION_STATUSES}")
+    if source not in EVENT_SOURCES:
+        raise ValueError(f"source must be one of {EVENT_SOURCES}")
     ts = now()
+    at = at or ts
     with connect() as c:
-        c.execute(
-            """INSERT INTO applications (job_id, status, cover_letter, answers, notes,
-                                         resume_path, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-               ON CONFLICT(job_id) DO UPDATE SET
-                 status = excluded.status,
-                 cover_letter = COALESCE(excluded.cover_letter, applications.cover_letter),
-                 answers = COALESCE(excluded.answers, applications.answers),
-                 notes = COALESCE(excluded.notes, applications.notes),
-                 resume_path = COALESCE(excluded.resume_path, applications.resume_path),
-                 updated_at = excluded.updated_at""",
-            (job_id, status, cover_letter, json.dumps(answers) if answers else None,
-             notes, resume_path, ts, ts),
-        )
+        if evidence and c.execute(
+                "SELECT 1 FROM application_events WHERE job_id = ? AND status = ? AND evidence = ?",
+                (job_id, status, evidence)).fetchone():
+            row = c.execute("SELECT status FROM applications WHERE job_id = ?", (job_id,)).fetchone()
+            return {"status": row["status"] if row else None, "changed": False, "duplicate": True}
+
+        row = c.execute("SELECT status, created_at, updated_at FROM applications WHERE job_id = ?",
+                        (job_id,)).fetchone()
+        current = row["status"] if row else None
+        apply = (source == "user" or current is None or status in ("rejected", "offer")
+                 or STATUS_RANK[status] > STATUS_RANK[current])
+        c.execute("""INSERT INTO application_events (job_id, status, at, source, evidence,
+                                                     applied, recorded_at)
+                     VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                  (job_id, status, at, source, evidence, int(apply), ts))
+        if row is None:
+            c.execute("""INSERT INTO applications (job_id, status, cover_letter, answers, notes,
+                                                   resume_path, created_at, updated_at)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                      (job_id, status, cover_letter, json.dumps(answers) if answers else None,
+                       notes, resume_path, at, at))
+        else:
+            c.execute(
+                """UPDATE applications SET
+                     status = CASE WHEN ? THEN ? ELSE status END,
+                     cover_letter = COALESCE(?, cover_letter),
+                     answers = COALESCE(?, answers),
+                     notes = COALESCE(?, notes),
+                     resume_path = COALESCE(?, resume_path),
+                     created_at = MIN(created_at, ?),
+                     updated_at = CASE WHEN ? THEN MAX(updated_at, ?) ELSE updated_at END
+                   WHERE job_id = ?""",
+                (int(apply), status, cover_letter, json.dumps(answers) if answers else None,
+                 notes, resume_path, at, int(apply), at, job_id))
+    return {"status": status if apply else current, "changed": apply and status != current,
+            "duplicate": False}
+
+
+def application_events(job_id: str) -> list[dict[str, Any]]:
+    with connect() as c:
+        rows = c.execute("""SELECT status, at, source, evidence, applied FROM application_events
+                            WHERE job_id = ? ORDER BY at, id""", (job_id,)).fetchall()
+    return [{**dict(r), "applied": bool(r["applied"])} for r in rows]
+
+
+def _norm_name(s: str | None) -> str:
+    return re.sub(r"[^a-z0-9]", "", (s or "").lower())
+
+
+def find_job_by_name(company: str, title: str) -> dict[str, Any] | None:
+    """A stored job matching company and title (ignoring case and punctuation), preferring
+    one that already has an application."""
+    co, ti = _norm_name(company), _norm_name(title)
+    with connect() as c:
+        rows = c.execute("""SELECT j.*, a.status AS application_status FROM jobs j
+                            LEFT JOIN applications a ON a.job_id = j.id""").fetchall()
+    hits = [r for r in rows if _norm_name(r["company"]) == co and _norm_name(r["title"]) == ti]
+    hits.sort(key=lambda r: r["application_status"] is None)
+    return _job_row(hits[0]) if hits else None
+
+
+def add_manual_job(company: str, title: str, url: str | None = None,
+                   location: str | None = None) -> str:
+    """Store a job applied to outside the watched boards (LinkedIn, referral, ...)."""
+    jid = f"manual:{_norm_name(company)}:{_norm_name(title)}"
+    with connect() as c:
+        c.execute("""INSERT OR IGNORE INTO jobs (id, source, company, title, location, remote, url,
+                                                 apply_url, description, posted_at, fetched_at,
+                                                 skills, active)
+                     VALUES (?, 'manual', ?, ?, ?, 0, ?, ?, NULL, NULL, ?, NULL, 0)""",
+                  (jid, company, title, location, url, url, now()))
+    return jid
 
 
 def get_application(job_id: str) -> dict[str, Any] | None:
@@ -250,9 +338,9 @@ def get_application(job_id: str) -> dict[str, Any] | None:
     return d
 
 
-def list_applications(status: str | None = None) -> list[dict[str, Any]]:
+def list_applications(status: str | None = None, company: str | None = None) -> list[dict[str, Any]]:
     q = """SELECT a.job_id, a.status, a.notes, a.resume_path, a.created_at, a.updated_at,
-                  j.company, j.title, j.url
+                  j.company, j.title, j.url, j.source
            FROM applications a JOIN jobs j ON j.id = a.job_id"""
     args: tuple = ()
     if status:
@@ -260,4 +348,7 @@ def list_applications(status: str | None = None) -> list[dict[str, Any]]:
         args = (status,)
     q += " ORDER BY a.updated_at DESC"
     with connect() as c:
-        return [dict(r) for r in c.execute(q, args).fetchall()]
+        rows = [dict(r) for r in c.execute(q, args).fetchall()]
+    if company:
+        rows = [r for r in rows if _norm_name(company) in _norm_name(r["company"])]
+    return rows

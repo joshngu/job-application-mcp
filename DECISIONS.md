@@ -157,8 +157,37 @@ These came with the initial commit (`a372b00`). The reasons are the ones the REA
 ### D17: Use the server from your Claude account through Claude Code and the Claude desktop app
 - **Why:** Stated as "Since it's an MCP, I can just use it in my Claude account, right?", followed by "set it up for Claude Code. Desktop app."
 - **Thinking:** It's a local server. It needs your Python environment, a visible browser and your Downloads folder, so it works in the desktop app and Claude Code but not in claude.ai in a browser or on mobile. Those would need it hosted online, which would lose the visible browser and put your resume on a server.
-- **What changed:** Registered in the desktop app's `claude_desktop_config.json` (Microsoft Store install folder) and at user level in `~/.claude.json` for Claude Code. The repo's `.mcp.json` already covers this folder.
+- **What changed:** Registered in the desktop app's `claude_desktop_config.json` and at user level in `~/.claude.json` for Claude Code. The desktop app's config lives in `%LOCALAPPDATA%\Claude-Data\claude_pzs8sxrjxfjjc\`. Writing it to the Store app's `LocalCache` folder at first had no effect. The repo's `.mcp.json` already covers this folder.
 - **Status:** In place.
+
+### D18: Track every application, including ones made outside the tool
+- **Why:** Stated as "Also want to track the applications I've applied to… To track for you."
+- **What changed:**
+  - `log_application` records an application made anywhere (LinkedIn, referrals, company sites, Workday). It reuses the stored job when company and title match, and otherwise stores a manual entry, which never appears in job rankings.
+  - Every status change is kept with its date, source and evidence.
+  - New tools: `application_history` and `application_summary` (counts, response rate, follow-ups).
+  - `list_applications` now flags applications still "submitted" after 14 days with no news.
+  - A new "assessment" status covers online assessments and coding challenges.
+- **Status:** Built, with tests in `tests/test_tracking.py`.
+
+### D19: Claude may read your email, but never edit it or write emails
+- **Why:** Stated as "Claude is allowed to read not edit Or make emails."
+- **What changed:** The `sync_applications_from_email` prompt and the server's instructions forbid sending, drafting, replying, forwarding, labelling, archiving and deleting. Only the company, role, status, email date and a "gmail:<id> | <subject>" reference are stored. Message bodies are never copied.
+- **Status:** In place.
+
+### D20: Apply status changes from email automatically
+- **Why:** Stated as "Status changes from email be applied automatically."
+- **What changed:** Email updates are applied without confirmation, with two guards:
+  - They only move a status forward, so a late "thanks for applying" email can't undo "interviewing". Rejections and offers always apply.
+  - Re-reading the same email records nothing new.
+
+  You can still set any status yourself.
+- **Status:** In place.
+
+### D21: Back-fill applications from email since August
+- **Why:** Stated as "Backfill should go since August."
+- **What changed:** The email sync defaults to searching from 2026/08/01.
+- **Status:** Open. The first back-fill run was blocked because the Gmail connector needed signing in again.
 
 ---
 
