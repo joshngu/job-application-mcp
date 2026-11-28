@@ -60,17 +60,38 @@ _ENUMERATE_JS = r"""
     if (lb) { const t = lb.split(/\s+/).map(id => txt(document.getElementById(id))).join(' ').trim(); if (t && !GENERIC.test(t)) return t; }
     return contextLabel([el]) || el.placeholder || el.name || el.id || '';
   };
-  const groupLabel = (el, members) => {
+  // The element holding a group's question text: a <legend>, an aria-labelledby
+  // target, or (Ashby) a direct-child <label> that isn't one of the options' labels.
+  const groupLabelEl = (el, members) => {
     const fs = el.closest('fieldset, [role=radiogroup], [role=group]');
-    if (fs) {
-      const lg = fs.querySelector('legend') ||
-                 (fs.getAttribute('aria-labelledby') && document.getElementById(fs.getAttribute('aria-labelledby')));
-      if (lg && txt(lg)) return txt(lg);
-      if (fs.getAttribute('aria-label')) return fs.getAttribute('aria-label');
-    }
+    if (!fs) return null;
+    const by = fs.getAttribute('aria-labelledby');
+    return fs.querySelector(':scope > legend') || (by && document.getElementById(by)) ||
+           [...fs.querySelectorAll(':scope > label')].find(l => !members.some(m => m.labels && [...m.labels].includes(l))) ||
+           fs.querySelector('legend');
+  };
+  const groupLabel = (el, members) => {
+    const lg = groupLabelEl(el, members);
+    if (lg && txt(lg)) return txt(lg);
+    const fs = el.closest('fieldset, [role=radiogroup], [role=group]');
+    if (fs && fs.getAttribute('aria-label')) return fs.getAttribute('aria-label');
     return contextLabel(members) || el.name;
   };
-  const isReq = (el, label) => el.required || el.getAttribute('aria-required') === 'true' || /[*✱]\s*$/.test(label);
+  // Required markers often live only in CSS (Ashby: label::after { content: "*" }).
+  const STAR = /[*✱]/;
+  const labelReq = l => !!l && (STAR.test(getComputedStyle(l, '::after').content || '') ||
+                                STAR.test(getComputedStyle(l, '::before').content || '') ||
+                                (/(^|[\s_-])required/i.test(typeof l.className === 'string' ? l.className : '') &&
+                                 !/(not|non|un)[-_]?required/i.test(l.className)));
+  const isReq = (el, label, labelEl) => el.required || el.getAttribute('aria-required') === 'true' ||
+    /[*✱]\s*$/.test(label) || labelReq(labelEl || (el.labels && el.labels[0]));
+  // Yes/No toggle buttons backed by a hidden checkbox (Ashby boolean questions).
+  const buttonGroup = el => {
+    if (el.type !== 'checkbox' || !el.parentElement) return null;
+    const btns = [...el.parentElement.querySelectorAll(':scope > button[aria-pressed]')];
+    return btns.length >= 2 ? btns : null;
+  };
+  const labelFor = key => key ? document.querySelector('label[for="' + CSS.escape(key) + '"]') : null;
 
   const skip = new Set(['hidden', 'submit', 'button', 'image', 'reset', 'search']);
   const els = [...document.querySelectorAll('input, textarea, select')].filter(el => !skip.has(el.type));
@@ -80,14 +101,39 @@ _ENUMERATE_JS = r"""
     // shadow inputs behind custom widgets (e.g. react-select's requiredInput)
     if (el.tabIndex === -1 && el.getAttribute('aria-hidden') === 'true') return;
     if (el.type !== 'file' && !visible(el) && el.type !== 'radio' && el.type !== 'checkbox') return;
-    if (el.type === 'radio' || (el.type === 'checkbox' && el.name &&
-        document.querySelectorAll('input[type=checkbox][name="' + CSS.escape(el.name) + '"]').length > 1)) {
-      const key = el.type + ':' + el.name;
+    const btns = buttonGroup(el);
+    if (btns) {
+      const container = el.closest('[data-field-path]') || el.parentElement.parentElement;
+      const lab = labelFor(el.name) || labelFor(el.id) || (container && container.querySelector('label'));
+      const label = (lab && txt(lab)) || contextLabel([el, ...btns]) || el.name;
+      const options = btns.map((b, j) => {
+        const idx = i + '-opt-' + j;
+        b.setAttribute('data-jobmcp', idx);
+        return { idx, label: txt(b) };
+      });
+      fields.push({ key: 'buttons:' + (el.name || i), label, kind: 'button_group',
+                    required: isReq(el, label, lab), options });
+      return;
+    }
+    // Checkboxes with distinct names inside one fieldset are still one question.
+    const fs = el.type === 'checkbox' ? el.closest('fieldset') : null;
+    const fsMembers = fs ? [...fs.querySelectorAll('input[type=checkbox]')] : [];
+    const sameName = el.type === 'checkbox' && el.name &&
+      document.querySelectorAll('input[type=checkbox][name="' + CSS.escape(el.name) + '"]').length > 1;
+    if (el.type === 'radio' || sameName || fsMembers.length > 1) {
+      let key, members;
+      if (el.type === 'radio' || sameName) {
+        key = el.type + ':' + el.name;
+        members = [...document.querySelectorAll('input[type=' + el.type + '][name="' + CSS.escape(el.name) + '"]')];
+      } else {
+        if (!fs.hasAttribute('data-jobmcp-fs')) fs.setAttribute('data-jobmcp-fs', String(i));
+        key = 'checkbox:fieldset-' + fs.getAttribute('data-jobmcp-fs');
+        members = fsMembers;
+      }
       if (!groups[key]) {
-        const members = [...document.querySelectorAll('input[type=' + el.type + '][name="' + CSS.escape(el.name) + '"]')];
         const label = groupLabel(el, members);
         groups[key] = { key, label, kind: el.type === 'radio' ? 'radio' : 'checkbox_group',
-                        required: isReq(el, label), options: [] };
+                        required: isReq(el, label, groupLabelEl(el, members)), options: [] };
         fields.push(groups[key]);
       }
       groups[key].options.push({ idx: String(i), label: labelOf(el) || el.value });
@@ -223,6 +269,13 @@ def _variants(value: str) -> list[str]:
     return [v]
 
 
+def _as_choice(value: Any) -> Any:
+    """Booleans answer Yes/No questions."""
+    if isinstance(value, bool):
+        return "Yes" if value else "No"
+    return value
+
+
 def _pick_option(options: list[str], value: str) -> str | None:
     """Exact (or alias) match first, then substring containment."""
     vs = [v for v in _variants(str(value)) if v]
@@ -254,7 +307,18 @@ async def _fill_field(page: Any, f: dict[str, Any], value: Any) -> str | None:
     """Fill one field. Returns the value actually set (option text for choice
     fields, so fuzzy picks are visible to the caller), or None on failure."""
     kind = f["kind"]
+    if kind in ("radio", "checkbox_group", "button_group", "select", "combobox"):
+        value = [_as_choice(v) for v in value] if isinstance(value, list) else _as_choice(value)
     try:
+        if kind == "button_group":
+            opt = _pick_option([o["label"] for o in f["options"]], str(value))
+            if not opt:
+                return None
+            idx = next(o["idx"] for o in f["options"] if o["label"] == opt)
+            btn = page.locator(f'[data-jobmcp="{idx}"]')
+            if await btn.get_attribute("aria-pressed") != "true":
+                await btn.click(timeout=3000)
+            return opt if await btn.get_attribute("aria-pressed") == "true" else None
         if kind in ("radio", "checkbox_group"):
             wanted = value if isinstance(value, list) else [value]
             picked = []
@@ -370,6 +434,21 @@ async def open_form(job: dict[str, Any], profile: dict[str, Any]) -> dict[str, A
     }
 
 
+async def open_assisted(job: dict[str, Any]) -> str:
+    """Open an application page for the user to complete themselves (Workday:
+    per-company account + multi-page wizard). Returns the page URL."""
+    async with _lock:
+        ctx = await _get_context()
+        old = _sessions.pop(job["id"], None)
+        if old and not old.page.is_closed():
+            await old.page.close()
+        page = await ctx.new_page()
+        await page.goto(job["apply_url"], wait_until="domcontentloaded", timeout=45000)
+        await page.bring_to_front()
+        _sessions[job["id"]] = Session(page, job, [])
+        return page.url
+
+
 async def fill_form(job: dict[str, Any], profile: dict[str, Any], answers: dict[str, Any],
                     cover_letter: str | None, submit: bool) -> dict[str, Any]:
     sess = _sessions.get(job["id"])
@@ -399,7 +478,9 @@ async def fill_form(job: dict[str, Any], profile: dict[str, Any], answers: dict[
             failed.append(f["label"])
         else:
             entry = {"field": f["label"], "value": got}
-            if f["kind"] in ("select", "combobox", "radio", "checkbox_group") and _norm(got) != _norm(str(value)):
+            asked = ", ".join(str(_as_choice(v)) for v in (value if isinstance(value, list) else [value]))
+            if (f["kind"] in ("select", "combobox", "radio", "checkbox_group", "button_group")
+                    and _norm(got) != _norm(asked)):
                 entry["requested"] = value  # fuzzy pick: confirm with the user
             filled.append(entry)
         await page.wait_for_timeout(150)

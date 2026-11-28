@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import shutil
 import sys
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Any, AsyncIterator, Literal
 
@@ -19,7 +21,7 @@ from .resume import extract_text, parse_resume
 logging.basicConfig(stream=sys.stderr, level=logging.INFO)  # stdout is the MCP channel
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
-Source = Literal["greenhouse", "lever", "ashby"]
+Source = Literal["greenhouse", "lever", "ashby", "workday"]
 DONE_STATUSES = {"submitted", "skipped", "interviewing", "rejected", "offer"}
 
 
@@ -52,6 +54,20 @@ def _require_profile() -> dict[str, Any]:
     return p
 
 
+RESUME_SUFFIXES = {".pdf", ".docx", ".doc", ".txt", ".md"}
+
+
+def _profile_with_resume(resume_path: str | None) -> dict[str, Any]:
+    """The profile, with resume_path swapped for a specific version if given."""
+    profile = _require_profile()
+    if resume_path:
+        p = Path(resume_path).expanduser().resolve()
+        if not p.is_file() or p.suffix.lower() not in RESUME_SUFFIXES:
+            raise ValueError(f"Not a resume file: {p}")
+        profile = {**profile, "resume_path": str(p)}
+    return profile
+
+
 def _require_job(job_id: str) -> dict[str, Any]:
     j = db.get_job(job_id)
     if not j:
@@ -77,15 +93,41 @@ def load_resume(path: str) -> dict[str, Any]:
 
     parsed = parse_resume(text)
     old = db.get_profile() or {}
-    for keep in ("desired_titles", "desired_locations", "remote_ok", "exclude_keywords",
-                 "work_authorization", "requires_sponsorship", "location", "website",
-                 "current_company"):
-        if old.get(keep):
-            parsed[keep] = old[keep]
+    # Keep stated preferences across resume versions, but never carry one
+    # person's answers (work authorization, location) onto someone else's resume.
+    old_email, new_email = (old.get("email") or "").lower(), (parsed.get("email") or "").lower()
+    if not (old_email and new_email and old_email != new_email):
+        for keep in ("desired_titles", "desired_locations", "remote_ok", "exclude_keywords",
+                     "work_authorization", "requires_sponsorship", "location", "website",
+                     "current_company"):
+            if old.get(keep):
+                parsed[keep] = old[keep]
     parsed.update(resume_path=str(stored), resume_text=text)
     db.save_profile(parsed)
     return {"profile": {k: v for k, v in parsed.items() if k != "resume_text"},
             "resume_text": text[:6000]}
+
+
+@mcp.tool()
+def find_resumes(folder: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
+    """List resume versions on disk (PDF/DOCX/TXT/MD with resume, résumé or CV in the
+    name), newest first. Searches `folder`, or Downloads, Documents and Desktop.
+    Pick the version that best fits a job and pass it to fill_application(resume_path=...)."""
+    roots = [Path(folder).expanduser()] if folder else \
+        [Path.home() / d for d in ("Downloads", "Documents", "Desktop")]
+    name_re = re.compile(r"resume|résumé|\bcv\b|_cv|cv_", re.I)
+    found = {}
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for p in root.rglob("*"):
+            if len(p.relative_to(root).parts) > 3:
+                continue
+            if p.suffix.lower() in RESUME_SUFFIXES and name_re.search(p.stem) and p.is_file():
+                found[p.resolve()] = p.stat().st_mtime
+    newest = sorted(found.items(), key=lambda kv: -kv[1])[:limit]
+    return [{"path": str(p), "name": p.name,
+             "modified": datetime.fromtimestamp(t).strftime("%Y-%m-%d %H:%M")} for p, t in newest]
 
 
 @mcp.tool()
@@ -124,22 +166,30 @@ async def find_company_boards(companies: list[str]) -> dict[str, Any]:
     ones to add_companies.
     """
     results = await asyncio.gather(*(sources.find_boards(c) for c in companies))
-    return {c: r or "no public Greenhouse/Lever/Ashby board found" for c, r in zip(companies, results)}
+    return {c: r or ("no public Greenhouse/Lever/Ashby board found. If the company uses Workday, "
+                     "ask the user for (or look up) its <company>.wd<N>.myworkdayjobs.com URL and "
+                     "pass it to add_companies(source='workday', ...)")
+            for c, r in zip(companies, results)}
 
 
 @mcp.tool()
 def add_companies(source: Source, tokens: list[str]) -> list[dict[str, str]]:
     """Add company boards to the watchlist. token = board slug, e.g. greenhouse 'stripe'
     (boards.greenhouse.io/stripe), lever 'palantir' (jobs.lever.co/palantir),
-    ashby 'ramp' (jobs.ashbyhq.com/ramp)."""
-    db.add_companies(source, tokens)
+    ashby 'ramp' (jobs.ashbyhq.com/ramp). For workday, pass the career-site URL,
+    e.g. 'https://salesforce.wd12.myworkdayjobs.com/External_Career_Site'."""
+    db.add_companies(source, _tokens(source, tokens))
     return db.list_companies()
+
+
+def _tokens(source: str, tokens: list[str]) -> list[str]:
+    return [sources.workday_token(t) for t in tokens] if source == "workday" else tokens
 
 
 @mcp.tool()
 def remove_companies(source: Source, tokens: list[str]) -> list[dict[str, str]]:
     """Remove company boards from the watchlist."""
-    db.remove_companies(source, tokens)
+    db.remove_companies(source, _tokens(source, tokens))
     return db.list_companies()
 
 
@@ -154,18 +204,26 @@ async def discover_jobs(include_remotive: bool = True,
                         remotive_queries: list[str] | None = None) -> dict[str, Any]:
     """Fetch current postings from every watched board (and optionally Remotive's
     remote-jobs feed, searched by your desired titles). Stores them locally and
-    marks closed postings inactive. Run before rank_jobs."""
+    marks closed postings inactive. Run before rank_jobs.
+
+    Workday boards are searched by the first 3 desired titles (newest 40 each) and
+    rate-limited to 4 requests a minute, so each Workday board adds 1-2 minutes."""
     boards = [(c["source"], c["token"]) for c in db.list_companies()]
-    results, errors = await sources.fetch_boards(boards)
+    profile = db.get_profile() or {}
+    # Workday boards are searched, not listed in full: big employers post thousands.
+    workday_queries = (profile.get("desired_titles") or [])[:3] or None
+    workday_known = {t: db.board_jobs("workday", t.split("/")[0]) for s, t in boards if s == "workday"}
+    results, errors = await sources.fetch_boards(boards, workday_queries=workday_queries,
+                                                 workday_known=workday_known)
     total = 0
     for (source, token), jobs in results.items():
         # skill extraction in upsert is CPU-bound; keep the event loop responsive
         total += await asyncio.to_thread(db.upsert_jobs, jobs)
-        db.mark_inactive(source, token, {j["id"] for j in jobs})
+        company = token.split("/")[0] if source == "workday" else token
+        db.mark_inactive(source, company, {j["id"] for j in jobs})
 
     remotive = 0
     if include_remotive:
-        profile = db.get_profile() or {}
         queries = remotive_queries or (profile.get("desired_titles") or [])[:3]
         async with sources.client() as c:
             for q in queries:
@@ -190,28 +248,48 @@ def rank_jobs(limit: int = 20, min_score: float = 0, remote_only: bool = False,
     """Rank stored jobs against the profile (0-100) with an explanation per job.
 
     location_strict drops jobs that don't match desired_locations (unless remote and
-    remote_ok). applyable_only keeps only Greenhouse/Lever/Ashby jobs that
-    open_application can fill.
+    remote_ok). applyable_only drops jobs open_application can't open (Remotive).
+    Each result's apply_mode is 'auto' (form filled for you: Greenhouse/Lever/Ashby),
+    'assisted' (Workday: opened for the user to complete) or 'manual' (external site).
     """
     profile = _require_profile()
     jobs = db.active_jobs()
     if not include_applied:
         jobs = [j for j in jobs if j.get("application_status") not in DONE_STATUSES]
     if applyable_only:
-        jobs = [j for j in jobs if j["source"] in sources.APPLYABLE_SOURCES]
+        jobs = [j for j in jobs if _apply_mode(j["source"]) != "manual"]
     ranked = matching.rank(jobs, profile, remote_only=remote_only, location_strict=location_strict)
+    no_desc = {j["id"] for j in jobs if not j.get("description")}
+    for r in ranked:
+        r["apply_mode"] = _apply_mode(r["source"])
+        if r["job_id"] in no_desc:
+            # Scored on title and location only; get_job downloads the description.
+            r["details_pending"] = True
     return [r for r in ranked if r["score"] >= min_score][:limit]
 
 
+def _apply_mode(source: str) -> str:
+    if source in sources.APPLYABLE_SOURCES:
+        return "auto"
+    return "assisted" if source in sources.ASSISTED_SOURCES else "manual"
+
+
 @mcp.tool()
-def get_job(job_id: str, max_chars: int = 8000) -> dict[str, Any]:
-    """Full job posting plus match analysis. Read this before writing a cover letter."""
+async def get_job(job_id: str, max_chars: int = 8000) -> dict[str, Any]:
+    """Full job posting plus match analysis. Read this before writing a cover letter.
+    For Workday postings this also downloads the description the first time."""
     job = _require_job(job_id)
     profile = _require_profile()
+    if job["source"] == "workday" and not job.get("description"):
+        async with sources.client() as c:
+            job = {**job, **await sources.fetch_workday_detail(c, job)}
+        await asyncio.to_thread(db.upsert_jobs, [job])
+        job = {**_require_job(job_id), "application_status": job.get("application_status")}
     match = matching.rank([job], profile)
     job["description"] = (job.get("description") or "")[:max_chars]
     job["match"] = match[0] if match else None
     job["applyable"] = job["source"] in sources.APPLYABLE_SOURCES
+    job["apply_mode"] = _apply_mode(job["source"])
     job["application"] = db.get_application(job_id)
     return job
 
@@ -219,20 +297,36 @@ def get_job(job_id: str, max_chars: int = 8000) -> dict[str, Any]:
 # ------------------------------------------------------------------ apply
 
 @mcp.tool()
-async def open_application(job_id: str) -> dict[str, Any]:
+async def open_application(job_id: str, resume_path: str | None = None) -> dict[str, Any]:
     """Open the job's application form in a visible browser and list its fields.
 
     'auto_filled' fields will be filled from the profile. 'needs_answers' are the
     rest (custom questions, EEO, work authorization...). Draft answers for them —
     using only facts from the profile or the user — and pass them to
-    fill_application keyed by field label (or key).
+    fill_application keyed by field label (or key). resume_path picks a specific
+    resume version (see find_resumes); default is the one from load_resume.
     """
     job = _require_job(job_id)
+    if job["source"] in sources.ASSISTED_SOURCES:
+        url = await applier.open_assisted(job)
+        if not (db.get_application(job_id) or {}).get("status"):
+            db.upsert_application(job_id, "drafted",
+                                  resume_path=_profile_with_resume(resume_path).get("resume_path"))
+        return {
+            "applyable": "assisted", "url": url,
+            "resume_to_upload": _profile_with_resume(resume_path).get("resume_path"),
+            "next": ("Workday application opened in the browser. The user must sign in or create "
+                     "an account for this company themselves (never ask for or type their password). "
+                     "Workday's wizard is: My Information, My Experience, Application Questions, "
+                     "Voluntary Disclosures, Review. Help by giving the user the answers to paste, "
+                     "using only facts from the profile. When they submit, call "
+                     "update_application(status='submitted')."),
+        }
     if job["source"] not in sources.APPLYABLE_SOURCES:
         return {"applyable": False, "apply_url": job["apply_url"],
                 "next": "This source links to an external site; apply manually and then "
                         "call update_application(status='submitted')."}
-    result = await applier.open_form(job, _require_profile())
+    result = await applier.open_form(job, _profile_with_resume(resume_path))
     if not (db.get_application(job_id) or {}).get("status"):
         db.upsert_application(job_id, "drafted")
     return result
@@ -240,23 +334,31 @@ async def open_application(job_id: str) -> dict[str, Any]:
 
 @mcp.tool()
 async def fill_application(job_id: str, answers: dict[str, Any] | None = None,
-                           cover_letter: str | None = None, submit: bool = False) -> dict[str, Any]:
+                           cover_letter: str | None = None, submit: bool = False,
+                           resume_path: str | None = None) -> dict[str, Any]:
     """Fill the open application form: profile fields, resume upload, cover letter
     (uploaded as .docx or pasted into a text box), and your `answers`
-    ({label_or_key: value}; for radio/select give the option text).
+    ({label_or_key: value}; for radio/select give the option text; true/false for Yes/No).
+    resume_path attaches a specific resume version (see find_resumes).
 
     submit=false (default) leaves the filled form open for the human to review and
     submit. Only set submit=true after the user explicitly approves this application.
     Returns filled/failed/unanswered fields and a screenshot path.
     """
     job = _require_job(job_id)
+    if job["source"] in sources.ASSISTED_SOURCES:
+        raise ValueError("Workday forms aren't auto-filled yet. Use open_application, let the user "
+                         "complete the wizard, then update_application(status='submitted').")
     if job["source"] not in sources.APPLYABLE_SOURCES:
         raise ValueError("Not an applyable source; apply manually at " + str(job["apply_url"]))
     answers = answers or {}
-    result = await applier.fill_form(job, _require_profile(), answers, cover_letter, submit)
+    profile = _profile_with_resume(resume_path)
+    result = await applier.fill_form(job, profile, answers, cover_letter, submit)
     status = "submitted" if result["submitted"] else "filled"
-    db.upsert_application(job_id, status, cover_letter=cover_letter, answers=answers)
+    db.upsert_application(job_id, status, cover_letter=cover_letter, answers=answers,
+                          resume_path=profile.get("resume_path"))
     result["status"] = status
+    result["resume_attached"] = profile.get("resume_path")
     return result
 
 
@@ -298,11 +400,14 @@ def apply_to_best_jobs(resume_path: str, how_many: int = 5) -> str:
 2. Ask which companies I'm interested in (or suggest 15-30 that fit my background). Use
    find_company_boards then add_companies for the ones that have boards.
 3. discover_jobs, then rank_jobs(limit=25, applyable_only=true). Present the top matches as a
-   table (score, title, company, location, key matched/missing skills) and recommend
+   table (score, title, company, location, apply mode, key matched/missing skills) and recommend
    {how_many}. Let me adjust the list.
 4. For each approved job: get_job, write a concise tailored cover letter (no invented facts),
+   pick the best-fitting resume version from find_resumes (tell me which one and why),
    open_application, draft answers for needs_answers fields (ask me for anything you can't
    answer truthfully from my profile), then fill_application with submit=false.
+   For apply_mode 'assisted' (Workday): open_application, then I sign in or create the account
+   myself; give me your drafted answers for each wizard page to paste in.
 5. Tell me to review the browser window. Only submit (fill_application submit=true, or I press
    the button and you call update_application status='submitted') once I approve each one.
 6. Finish with list_applications as a summary.

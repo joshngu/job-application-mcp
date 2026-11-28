@@ -19,7 +19,7 @@ SKILLS: dict[str, str] = {
     "react": r"react(?:\.js|js)?", "next.js": r"next\.?js", "vue": r"vue(?:\.js)?",
     "angular": r"angular", "node.js": r"node(?:\.js|js)?", "django": r"django",
     "flask": r"flask", "fastapi": r"fastapi", "rails": r"rails|ruby on rails",
-    "spring": r"spring boot|spring", "graphql": r"graphql", "rest": r"rest(?:ful)? api",
+    "spring": r"spring boot|spring(?!\s*['’]?\d)(?!\s+(?:semester|term|quarter|break|intern(?:ship)?)\b)", "graphql": r"graphql", "rest": r"rest(?:ful)? api",
     "html/css": r"html|css|tailwind", "react native": r"react native", "flutter": r"flutter",
     # data / ml
     "machine learning": r"machine learning|\bml\b", "deep learning": r"deep learning",

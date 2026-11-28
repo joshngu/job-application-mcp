@@ -1,0 +1,33 @@
+<!-- Trimmed copy of the markup Ashby rendered for a Ramp application form (Nov 2026). -->
+<html><head><style>
+  ._required_x::after { content: "*"; color: red; }
+</style></head><body><form>
+  <div><label for="name" class="_heading_x _required_x">Legal Name</label><input id="name" required></div>
+  <div><label for="site" class="_heading_x">Website/Github/etc.</label><input id="site"></div>
+
+  <fieldset>
+    <label for="loc" class="_heading_x _required_x">Where are you located?</label>
+    <div><span><input type="checkbox" id="loc-0" name="NYC"></span><label for="loc-0">NYC</label></div>
+    <div><span><input type="checkbox" id="loc-1" name="Open to relo to NYC"></span><label for="loc-1">Open to relo to NYC</label></div>
+    <div><span><input type="checkbox" id="loc-2" name="Remote - US"></span><label for="loc-2">Remote - US</label></div>
+  </fieldset>
+
+  <div data-field-path="q5">
+    <label for="q5" class="_heading_x _required_x">Do you have a minimum of 5 years of Software Engineering experience?</label>
+    <div><button type="button" aria-pressed="false">Yes</button><button type="button" aria-pressed="false">No</button>
+      <input type="checkbox" tabindex="-1" name="q5"></div>
+  </div>
+  <div data-field-path="q6">
+    <label for="q6" class="_heading_x">Open to occasional travel?</label>
+    <div><button type="button" aria-pressed="false">Yes</button><button type="button" aria-pressed="false">No</button>
+      <input type="checkbox" tabindex="-1" name="q6"></div>
+  </div>
+
+  <div><input type="checkbox" id="terms"><label for="terms" class="_required_x">I agree to the terms</label></div>
+</form>
+<script>
+  document.querySelectorAll('button[aria-pressed]').forEach(b => b.addEventListener('click', () => {
+    b.parentElement.querySelectorAll('button').forEach(x => x.setAttribute('aria-pressed', String(x === b)));
+    b.parentElement.querySelector('input').checked = b.textContent === 'Yes';
+  }));
+</script></body></html>

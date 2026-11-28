@@ -16,11 +16,10 @@ from .text import extract_skills
 EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
 PHONE_RE = re.compile(r"(?:\+?\d{1,3}[\s.-]?)?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}")
 URL_RE = re.compile(r"(?:https?://)?(?:www\.)?[\w-]+\.[a-z]{2,}(?:/[\w\-./?=&%#]*)?", re.I)
-YEAR_RANGE_RE = re.compile(
-    r"((?:19|20)\d{2})\s*(?:-|–|—|to)\s*((?:19|20)\d{2}|present|current|now)", re.I)
 TITLE_WORDS = re.compile(
     r"\b(engineer|developer|scientist|analyst|manager|designer|architect|consultant|"
-    r"lead|director|specialist|intern|administrator|researcher|coordinator)\b", re.I)
+    r"lead|director|specialist|intern|administrator|researcher|coordinator|"
+    r"founder|co-founder|instructor)\b", re.I)
 
 
 def extract_text(path: str | Path) -> str:
@@ -42,14 +41,61 @@ def extract_text(path: str | Path) -> str:
     return p.read_text(encoding="utf-8", errors="ignore")
 
 
+_MONTHS = {m: i for i, m in enumerate(
+    "jan feb mar apr may jun jul aug sep oct nov dec".split(), 1)}
+_MONTH = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?"
+
+
+def _date_point(p: str) -> str:
+    """'May 2026', '05/2026' or '2026', with named groups {p}m / {p}n / {p}y."""
+    return rf"(?:(?P<{p}m>{_MONTH})\s+|(?P<{p}n>\d{{1,2}})/)?(?P<{p}y>(?:19|20)\d{{2}})"
+
+
+DATE_RANGE_RE = re.compile(
+    _date_point("s") + r"\s*(?:-|–|—|to)\s*(?:" + _date_point("e") +
+    r"|(?P<now>present|current|now))", re.I)
+# Dates under these headings are schooling or side projects, not work history.
+NON_WORK_HEADINGS = re.compile(
+    r"^(education|projects?|personal projects|academic projects|relevant coursework|"
+    r"coursework|certifications?|awards|honors)\b", re.I)
+HEADING_RE = re.compile(r"^[A-Z][A-Z &/,-]{2,40}$")
+
+
+def _work_text(text: str) -> str:
+    """Drop the sections whose dates aren't employment."""
+    keep, skipping = [], False
+    for ln in text.splitlines():
+        s = ln.strip()
+        if HEADING_RE.match(s):
+            skipping = bool(NON_WORK_HEADINGS.match(s))
+        if not skipping:
+            keep.append(ln)
+    return "\n".join(keep)
+
+
+def _month_index(m: re.Match, side: str, *, end: bool) -> int | None:
+    y = int(m.group(side + "y"))
+    if m.group(side + "m"):
+        mon = _MONTHS.get(m.group(side + "m")[:3].lower())
+    elif m.group(side + "n"):
+        mon = int(m.group(side + "n"))
+    else:
+        return y * 12  # year only, both ends at January: "2019 - 2022" is 3 years
+    if not mon or not 1 <= mon <= 12:
+        return None
+    # Month ranges are inclusive: "Jan 2026 - May 2026" is five months.
+    return y * 12 + (mon - 1) + (1 if end else 0)
+
+
 def _years_of_experience(text: str) -> float | None:
-    """Union of date ranges found in the resume, in years."""
-    this_year = date.today().year
+    """Union of employment date ranges, in years (to one decimal)."""
+    today = date.today()
+    now_idx = today.year * 12 + today.month  # through the current month
     spans = []
-    for start, end in YEAR_RANGE_RE.findall(text):
-        s = int(start)
-        e = this_year if not end[0].isdigit() else int(end)
-        if s <= e <= this_year:
+    for m in DATE_RANGE_RE.finditer(_work_text(text)):
+        s = _month_index(m, "s", end=False)
+        e = now_idx if m.group("now") else _month_index(m, "e", end=True)
+        if s is not None and e is not None and s < e <= now_idx:
             spans.append((s, e))
     if not spans:
         return None
@@ -62,7 +108,7 @@ def _years_of_experience(text: str) -> float | None:
             total += ce - cs
             cs, ce = s, e
     total += ce - cs
-    return float(total)
+    return round(total / 12, 1)
 
 
 def parse_resume(text: str) -> dict[str, Any]:
@@ -84,7 +130,9 @@ def parse_resume(text: str) -> dict[str, Any]:
     # Titles: short lines containing a title word (likely job headings).
     titles: list[str] = []
     for ln in lines:
-        if len(ln) <= 70 and TITLE_WORDS.search(ln):
+        # PDF layouts right-align location/dates after a run of spaces: "Founder      Houston, TX"
+        ln = re.split(r"\s{3,}|\t", ln)[0].strip()
+        if len(ln) <= 70 and TITLE_WORDS.search(ln) and not ln.startswith(("●", "•", "-", "*")):
             t = re.split(r"\s+(?:at|@|-|–|—|\||,)\s+", ln)[0].strip()
             if t and t.lower() not in (x.lower() for x in titles):
                 titles.append(t)

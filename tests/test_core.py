@@ -109,3 +109,290 @@ def test_application_tracking():
     assert a["status"] == "submitted" and a["cover_letter"] == "hi"
     with pytest.raises(ValueError):
         db.upsert_application("t:1", "bogus")
+
+
+def test_as_choice_maps_booleans():
+    assert apply._as_choice(True) == "Yes" and apply._as_choice(False) == "No"
+    assert apply._as_choice("NYC") == "NYC"
+
+
+def test_ashby_form_enumeration_and_fill():
+    """Ashby Yes/No buttons, distinct-name checkbox fieldsets and CSS-only
+    required markers must surface as required questions with the right labels."""
+    import asyncio
+    pw = pytest.importorskip("playwright.async_api")
+    html = (Path(__file__).parent / "fixtures" / "ashby_form.html").read_text(encoding="utf-8")
+
+    async def run():
+        async with pw.async_playwright() as p:
+            try:
+                browser = await p.chromium.launch()
+            except Exception as e:  # noqa: BLE001
+                pytest.skip(f"chromium unavailable: {e}")
+            page = await browser.new_page()
+            await page.set_content(html)
+            fields = {f["label"]: f for f in await page.evaluate(apply._ENUMERATE_JS)}
+
+            exp = fields["Do you have a minimum of 5 years of Software Engineering experience?"]
+            assert exp["kind"] == "button_group" and exp["required"] is True
+            assert [o["label"] for o in exp["options"]] == ["Yes", "No"]
+            travel = fields["Open to occasional travel?"]
+            assert travel["kind"] == "button_group" and travel["required"] is False
+
+            loc = fields["Where are you located?"]
+            assert loc["kind"] == "checkbox_group" and loc["required"] is True
+            assert [o["label"] for o in loc["options"]] == ["NYC", "Open to relo to NYC", "Remote - US"]
+
+            assert fields["Legal Name"]["required"] is True
+            assert fields["Website/Github/etc."]["required"] is False
+            assert fields["I agree to the terms"]["required"] is True
+            assert "Yes" not in fields  # no option text mistaken for a question
+
+            assert await apply._fill_field(page, exp, True) == "Yes"
+            assert await page.locator("[data-field-path=q5] button >> nth=0").get_attribute("aria-pressed") == "true"
+            assert await apply._fill_field(page, travel, "No") == "No"
+            assert await apply._fill_field(page, loc, ["NYC"]) == "NYC"
+            assert await page.locator("#loc-0").is_checked()
+            assert not await page.locator("#loc-1").is_checked()
+            await browser.close()
+
+    asyncio.run(run())
+
+
+def test_spring_season_is_not_a_skill():
+    assert "spring" not in extract_skills("Expected Graduation: Spring 2027. Spring semester TA.")
+    assert "spring" in extract_skills("Built services with Spring Boot and Java")
+
+
+def test_titles_drop_right_aligned_location():
+    text = ("Pat Lee\npat@x.com\nEXPERIENCE\nInvestment Technology Intern          Houston, TX\n"
+            "Founder            Houston, TX\n"
+            "Lead Technical Instructor                                          Houston, TX\n"
+            "● Led code reviews as lead engineer for 150 students\n")
+    assert parse_resume(text)["past_titles"] == [
+        "Investment Technology Intern", "Founder", "Lead Technical Instructor"]
+
+
+def test_experience_counts_month_ranges_and_skips_school_and_projects(monkeypatch):
+    import datetime as dt
+    from job_mcp import resume as resume_mod
+
+    class Nov2026(dt.date):
+        @classmethod
+        def today(cls):
+            return cls(2026, 11, 28)
+    monkeypatch.setattr(resume_mod, "date", Nov2026)
+    text = """Pat Lee
+EDUCATION
+State University        August 2023 - May 2027
+EXPERIENCE
+Acme             January 2026 - May 2026
+Borel            September 2026 - Present
+iCode            May 2025 - October 2025
+PROJECTS
+Search Agent     December 2024 - Present
+"""
+    # 5 + 3 + 6 months of work; school and project dates ignored
+    assert resume_mod._years_of_experience(text) == 1.2
+    assert resume_mod._years_of_experience("WORK\nAcme 2019 - 2022\n") == 3.0
+    assert resume_mod._years_of_experience("WORK\nAcme 03/2020 - 02/2021\n") == 1.0
+
+
+def test_exclude_keywords_match_whole_words():
+    profile = {"skills": [], "exclude_keywords": ["intern", "staff"], "resume_text": "python"}
+    jobs = [_job(1, "Software Engineering Intern", "x"), _job(2, "Summer Internship", "x"),
+            _job(3, "International Payments Engineer", "python"), _job(4, "Staffing Platform Engineer", "python"),
+            _job(5, "Staff Engineer", "x")]
+    assert sorted(r["job_id"] for r in matching.rank(jobs, profile)) == ["t:3", "t:4"]
+
+
+def test_resume_version_override_and_tracking(tmp_path):
+    from job_mcp import server
+    db.save_profile({"name": "Pat", "resume_path": "/default.pdf"})
+    alt = tmp_path / "Pat_Data_Resume.pdf"
+    alt.write_bytes(b"%PDF-1.4")
+    assert server._profile_with_resume(None)["resume_path"] == "/default.pdf"
+    assert server._profile_with_resume(str(alt))["resume_path"] == str(alt.resolve())
+    with pytest.raises(ValueError):
+        server._profile_with_resume(str(tmp_path / "missing.pdf"))
+    assert [r["name"] for r in server.find_resumes(str(tmp_path))] == ["Pat_Data_Resume.pdf"]
+
+    db.upsert_jobs([_job(1, "Engineer", "python")])
+    db.upsert_application("t:1", "filled", resume_path=str(alt))
+    db.upsert_application("t:1", "submitted")  # later status change keeps the resume
+    assert db.get_application("t:1")["resume_path"] == str(alt)
+
+
+def test_migration_adds_resume_column(tmp_path):
+    import sqlite3
+    old = sqlite3.connect(db.db_path())
+    old.execute("CREATE TABLE applications (job_id TEXT PRIMARY KEY, status TEXT NOT NULL, cover_letter TEXT,"
+                " answers TEXT, notes TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)")
+    old.commit(); old.close()
+    with db.connect() as c:
+        assert "resume_path" in {r["name"] for r in c.execute("PRAGMA table_info(applications)")}
+
+
+def test_workday_token_normalization():
+    from job_mcp.sources import workday_token
+    assert workday_token("https://salesforce.wd12.myworkdayjobs.com/External_Career_Site") == \
+        "salesforce/wd12/External_Career_Site"
+    assert workday_token("https://NVIDIA.wd5.myworkdayjobs.com/en-US/NVIDIAExternalCareerSite/job/x") == \
+        "nvidia/wd5/NVIDIAExternalCareerSite"
+    assert workday_token("salesforce/wd12/External_Career_Site") == "salesforce/wd12/External_Career_Site"
+    with pytest.raises(ValueError):
+        workday_token("https://boards.greenhouse.io/stripe")
+
+
+def _no_waiting(monkeypatch):
+    from job_mcp import sources
+    waits = []
+
+    async def fake_sleep(sec):
+        waits.append(sec)
+    monkeypatch.setattr(sources.asyncio, "sleep", fake_sleep)
+    sources._workday_calls.clear()
+    return waits
+
+
+def test_fetch_workday_lists_without_detail_requests(monkeypatch):
+    import asyncio, json as _json
+    import httpx
+    from job_mcp import sources
+    _no_waiting(monkeypatch)
+    monkeypatch.setattr(sources, "WORKDAY_RATE", (1000, 60.0))
+    posts = [{"title": f"Engineer {i}", "externalPath": f"/job/NY/Engineer-{i}_JR{i}",
+              "locationsText": "Remote - US" if i == 0 else "New York, NY", "postedOn": "Posted Today"}
+             for i in range(45)]
+    seen = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        assert req.url.path.endswith("/jobs"), "listing only; no detail requests"
+        body = _json.loads(req.content)
+        seen.append((body["searchText"], body["offset"]))
+        return httpx.Response(200, json={"total": 45 if body["offset"] == 0 else 0,
+                                         "jobPostings": posts[body["offset"]:body["offset"] + 20]})
+
+    async def run(known=None):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
+            return await sources.fetch_workday(c, "acme/wd1/Careers", ["software engineer"], known)
+
+    jobs = asyncio.run(run())
+    assert seen == [("software engineer", 0), ("software engineer", 20)]  # 2 pages max
+    assert len(jobs) == 40
+    j0 = jobs[0]
+    assert j0["id"] == "workday:acme:Engineer-0_JR0" and j0["remote"] is True
+    assert j0["url"] == "https://acme.wd1.myworkdayjobs.com/Careers/job/NY/Engineer-0_JR0"
+    assert j0["apply_url"].endswith("/Engineer-0_JR0/apply") and j0["description"] is None
+
+    stored = {**j0, "description": "Python and SQL"}
+    again = asyncio.run(run({j0["id"]: stored}))
+    assert again[0]["description"] == "Python and SQL"  # earlier details kept
+
+
+def test_fetch_workday_detail(monkeypatch):
+    import asyncio
+    import httpx
+    from job_mcp import sources
+    _no_waiting(monkeypatch)
+
+    def handler(req):
+        assert req.url.path == "/wday/cxs/acme/Careers/job/NY/Engineer-0_JR0"
+        return httpx.Response(200, json={"jobPostingInfo": {
+            "title": "Engineer 0", "location": "New York", "additionalLocations": ["Austin"],
+            "remoteType": "Remote", "jobDescription": "<p>Python &amp; SQL</p>", "startDate": "2026-11-20",
+            "externalUrl": "https://acme.wd1.myworkdayjobs.com/Careers/job/NY/Engineer-0_JR0"}})
+
+    job = {"id": "workday:acme:Engineer-0_JR0", "source": "workday", "company": "acme",
+           "title": "Engineer 0", "location": "2 Locations", "remote": False, "description": None,
+           "url": "https://acme.wd1.myworkdayjobs.com/Careers/job/NY/Engineer-0_JR0"}
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
+            return await sources.fetch_workday_detail(c, job)
+    d = asyncio.run(run())
+    assert d["description"] == "Python & SQL" and d["location"] == "New York; Austin" and d["remote"] is True
+
+
+def test_workday_throttle_and_backoff(monkeypatch):
+    import asyncio
+    import httpx
+    from job_mcp import sources
+    waits = _no_waiting(monkeypatch)
+    hits = {"n": 0}
+
+    def handler(req):
+        hits["n"] += 1
+        if hits["n"] <= 2:
+            return httpx.Response(429, headers={"retry-after": "7"} if hits["n"] == 1 else {})
+        return httpx.Response(200, json={"total": 0, "jobPostings": []})
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
+            return await sources.fetch_workday(c, "acme/wd1/Careers")
+    assert asyncio.run(run()) == []
+    assert waits == [7.0, 40]  # Retry-After honoured, then exponential backoff
+
+    # A burst beyond 4 requests a minute waits instead of hammering the site.
+    waits.clear()
+    sources._workday_calls.clear()
+    monkeypatch.setattr(sources.time, "monotonic", lambda: 1000.0)
+    async def burst():
+        for _ in range(4):
+            await sources._throttle("acme.wd1.myworkdayjobs.com")
+        sources._workday_calls["acme.wd1.myworkdayjobs.com"][0] -= 61  # oldest call ages out
+        await sources._throttle("acme.wd1.myworkdayjobs.com")
+    asyncio.run(burst())
+    assert waits == []  # under the limit once the oldest call is outside the window
+
+
+def test_workday_token_keeps_case_in_watchlist():
+    db.add_companies("workday", ["salesforce/wd12/External_Career_Site"])
+    db.add_companies("greenhouse", ["Stripe"])
+    assert {c["token"] for c in db.list_companies()} == {"salesforce/wd12/External_Career_Site", "stripe"}
+
+
+def test_workday_jobs_are_assisted_not_auto():
+    from job_mcp import server
+    db.save_profile({"skills": ["python"], "resume_text": "python engineer", "desired_titles": ["Engineer"]})
+    wd = {**_job(9, "Engineer", "python"), "id": "workday:acme:JR9", "source": "workday"}
+    db.upsert_jobs([wd, {**_job(8, "Engineer", "python"), "source": "remotive", "id": "remotive:8"}])
+    ranked = server.rank_jobs(applyable_only=True)
+    assert [(r["job_id"], r["apply_mode"]) for r in ranked] == [("workday:acme:JR9", "assisted")]
+
+
+def test_pending_details_get_typical_text_and_skill_scores():
+    profile = {"skills": ["python", "sql"], "resume_text": "python sql data pipelines",
+               "desired_titles": ["Data Engineer"]}
+    described = [_job(i, "Backend Engineer", "python sql data pipelines etl") for i in range(5)]
+    pending = {**_job(9, "Data Engineer", ""), "description": None, "skills": None}
+    ranked = {r["job_id"]: r for r in matching.rank(described + [pending], profile)}
+    p, d = ranked["t:9"], ranked["t:0"]
+    assert p["why"]["estimated"] == ["text", "skills"]
+    assert p["why"]["components"]["text"] == d["why"]["components"]["text"]  # median of described
+    assert p["score"] > d["score"]  # same typical fit, better title: ranks above, not at the bottom
+
+    # With too few described postings, fall back to a modest default instead of one job's score.
+    few = {r["job_id"]: r for r in matching.rank(described[:1] + [pending], profile)}
+    assert few["t:9"]["why"]["components"]["skills"] == 0.3
+
+
+def test_remote_respects_country():
+    us = {"location": "Houston, TX", "remote_ok": True, "desired_locations": ["New York"]}
+    remote = lambda loc: {"remote": True, "location": loc}
+    assert matching._location_score(remote("Argentina - Remote"), us) == 0.0
+    assert matching._location_score(remote("Remote - EMEA"), us) == 0.0
+    assert matching._location_score(remote("Remote - US"), us) == 1.0
+    assert matching._location_score(remote("Remote (United States or Canada)"), us) == 1.0
+    assert matching._location_score(remote("Remote"), us) == 1.0          # unrestricted
+    assert matching._location_score(remote("Remote - Indiana"), us) == 1.0  # not India
+    assert matching._location_score(remote("Remote - Canada"), {**us, "countries": ["Canada"]}) == 1.0
+    assert matching._location_score(remote("Argentina - Remote"), {"remote_ok": True}) == 1.0  # unknown user country
+
+
+def test_removing_a_company_hides_its_jobs():
+    db.add_companies("ashby", ["ramp"])
+    db.upsert_jobs([{**_job(1, "Engineer", "python"), "source": "ashby", "company": "ramp", "id": "ashby:ramp:1"},
+                    {**_job(2, "Engineer", "python"), "source": "ashby", "company": "other", "id": "ashby:other:2"}])
+    db.remove_companies("ashby", ["ramp"])
+    assert [j["id"] for j in db.active_jobs()] == ["ashby:other:2"]

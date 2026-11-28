@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS applications (
     cover_letter TEXT,
     answers TEXT,
     notes TEXT,
+    resume_path TEXT,  -- the resume file actually attached
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -74,12 +75,20 @@ def db_path() -> Path:
     return data_dir() / "jobs.db"
 
 
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Add columns introduced after a database was first created."""
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(applications)")}
+    if "resume_path" not in cols:
+        conn.execute("ALTER TABLE applications ADD COLUMN resume_path TEXT")
+
+
 @contextmanager
 def connect() -> Iterator[sqlite3.Connection]:
     conn = sqlite3.connect(db_path())
     conn.row_factory = sqlite3.Row
     try:
         conn.executescript(SCHEMA)
+        _migrate(conn)
         yield conn
         conn.commit()
     finally:
@@ -105,21 +114,32 @@ def save_profile(profile: dict[str, Any]) -> None:
 
 # -------------------------------------------------------------- companies
 
+def _norm_token(source: str, token: str) -> str:
+    # Workday site names are case-sensitive (".../External_Career_Site"); slugs aren't.
+    return token.strip() if source == "workday" else token.strip().lower()
+
+
 def add_companies(source: str, tokens: list[str]) -> None:
     with connect() as c:
         c.executemany(
             "INSERT OR IGNORE INTO companies (source, token) VALUES (?, ?)",
-            [(source, t.strip().lower()) for t in tokens if t.strip()],
+            [(source, _norm_token(source, t)) for t in tokens if t.strip()],
         )
 
 
 def remove_companies(source: str, tokens: list[str]) -> int:
+    """Stop watching boards and drop their jobs from rankings. Applications are kept;
+    re-adding the board and running discover_jobs brings live postings back."""
+    toks = [_norm_token(source, t) for t in tokens]
     with connect() as c:
-        cur = c.executemany(
-            "DELETE FROM companies WHERE source = ? AND token = ?",
-            [(source, t.strip().lower()) for t in tokens],
-        )
-        return cur.rowcount
+        cur = c.executemany("DELETE FROM companies WHERE source = ? AND token = ?",
+                            [(source, t) for t in toks])
+        removed = cur.rowcount
+        # Jobs store the board's company: the slug, or the tenant for Workday.
+        companies = [t.split("/")[0] if source == "workday" else t for t in toks]
+        c.executemany("UPDATE jobs SET active = 0 WHERE source = ? AND company = ?",
+                      [(source, co) for co in companies])
+        return removed
 
 
 def list_companies() -> list[dict[str, str]]:
@@ -165,6 +185,14 @@ def mark_inactive(source: str, company: str, live_ids: set[str]) -> None:
         c.executemany("UPDATE jobs SET active = 0 WHERE id = ?", stale)
 
 
+def board_jobs(source: str, company: str) -> dict[str, dict[str, Any]]:
+    """Stored jobs for one board, by id (lets fetchers skip re-downloading details)."""
+    with connect() as c:
+        rows = c.execute("SELECT * FROM jobs WHERE source = ? AND company = ?",
+                         (source, company)).fetchall()
+    return {r["id"]: _job_row(r) for r in rows}
+
+
 def _job_row(row: sqlite3.Row) -> dict[str, Any]:
     d = dict(row)
     d["skills"] = json.loads(d["skills"]) if d.get("skills") else None
@@ -190,23 +218,25 @@ def active_jobs() -> list[dict[str, Any]]:
 # ----------------------------------------------------------- applications
 
 def upsert_application(job_id: str, status: str, cover_letter: str | None = None,
-                       answers: dict | None = None, notes: str | None = None) -> None:
+                       answers: dict | None = None, notes: str | None = None,
+                       resume_path: str | None = None) -> None:
     if status not in APPLICATION_STATUSES:
         raise ValueError(f"status must be one of {APPLICATION_STATUSES}")
     ts = now()
     with connect() as c:
         c.execute(
             """INSERT INTO applications (job_id, status, cover_letter, answers, notes,
-                                         created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?)
+                                         resume_path, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(job_id) DO UPDATE SET
                  status = excluded.status,
                  cover_letter = COALESCE(excluded.cover_letter, applications.cover_letter),
                  answers = COALESCE(excluded.answers, applications.answers),
                  notes = COALESCE(excluded.notes, applications.notes),
+                 resume_path = COALESCE(excluded.resume_path, applications.resume_path),
                  updated_at = excluded.updated_at""",
             (job_id, status, cover_letter, json.dumps(answers) if answers else None,
-             notes, ts, ts),
+             notes, resume_path, ts, ts),
         )
 
 
@@ -221,7 +251,7 @@ def get_application(job_id: str) -> dict[str, Any] | None:
 
 
 def list_applications(status: str | None = None) -> list[dict[str, Any]]:
-    q = """SELECT a.job_id, a.status, a.notes, a.created_at, a.updated_at,
+    q = """SELECT a.job_id, a.status, a.notes, a.resume_path, a.created_at, a.updated_at,
                   j.company, j.title, j.url
            FROM applications a JOIN jobs j ON j.id = a.job_id"""
     args: tuple = ()
