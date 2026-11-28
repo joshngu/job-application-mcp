@@ -329,10 +329,12 @@ async def open_application(job_id: str, resume_path: str | None = None) -> dict[
         return {
             "applyable": "assisted", "url": url,
             "resume_to_upload": _profile_with_resume(resume_path).get("resume_path"),
-            "next": ("Workday application opened in the browser. The user must sign in or create "
-                     "an account for this company themselves (never ask for or type their password). "
-                     "Workday's wizard is: My Information, My Experience, Application Questions, "
-                     "Voluntary Disclosures, Review. Help by giving the user the answers to paste, "
+            "next": ("Workday application opened in the browser. Tell the user to create the "
+                     "account or sign in, and verify their email if asked; they do this themselves "
+                     "(never ask for or type their password, and don't read their email). Then call "
+                     "wait_for_signin(job_id), repeating while it says it's still waiting. Once "
+                     "signed in, the wizard is: My Information, My Experience, Application "
+                     "Questions, Voluntary Disclosures, Review. Give the user answers to paste, "
                      "using only facts from the profile. When they submit, call "
                      "update_application(status='submitted')."),
         }
@@ -374,6 +376,18 @@ async def fill_application(job_id: str, answers: dict[str, Any] | None = None,
     result["status"] = status
     result["resume_attached"] = profile.get("resume_path")
     return result
+
+
+@mcp.tool()
+async def wait_for_signin(job_id: str, timeout_seconds: int = 90) -> dict[str, Any]:
+    """Wait while the user creates a Workday account, verifies their email and signs in
+    in the open application window. Watches the window only: it never reads the user's
+    email or password. Returns signed_in=true once the wizard is past sign-in, or
+    signed_in=false with what it's waiting for after timeout_seconds (call it again)."""
+    job = _require_job(job_id)
+    if job["source"] not in sources.ASSISTED_SOURCES:
+        raise ValueError("wait_for_signin is for Workday applications (apply_mode 'assisted').")
+    return await applier.wait_for_signin(job_id, min(max(timeout_seconds, 5), 300))
 
 
 @mcp.tool()
@@ -420,8 +434,9 @@ def apply_to_best_jobs(resume_path: str, how_many: int = 5) -> str:
    pick the best-fitting resume version from find_resumes (tell me which one and why),
    open_application, draft answers for needs_answers fields (ask me for anything you can't
    answer truthfully from my profile), then fill_application with submit=false.
-   For apply_mode 'assisted' (Workday): open_application, then I sign in or create the account
-   myself; give me your drafted answers for each wizard page to paste in.
+   For apply_mode 'assisted' (Workday): open_application, then I create the account, verify my
+   email and sign in myself while you call wait_for_signin; then give me your drafted answers
+   for each wizard page to paste in.
 5. Tell me to review the browser window. Only submit (fill_application submit=true, or I press
    the button and you call update_application status='submitted') once I approve each one.
 6. Finish with list_applications as a summary.

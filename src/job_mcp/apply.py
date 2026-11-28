@@ -93,7 +93,8 @@ _ENUMERATE_JS = r"""
   };
   const labelFor = key => key ? document.querySelector('label[for="' + CSS.escape(key) + '"]') : null;
 
-  const skip = new Set(['hidden', 'submit', 'button', 'image', 'reset', 'search']);
+  // Passwords are never read or filled: the user types those themselves.
+  const skip = new Set(['hidden', 'submit', 'button', 'image', 'reset', 'search', 'password']);
   const els = [...document.querySelectorAll('input, textarea, select')].filter(el => !skip.has(el.type));
   const fields = [], groups = {};
   els.forEach((el, i) => {
@@ -549,6 +550,61 @@ async def open_form(job: dict[str, Any], profile: dict[str, Any]) -> dict[str, A
         "needs_answers": [f for f in pub if "auto" not in f],
         "auto_filled": [f for f in pub if "auto" in f],
     }
+
+
+# Where a Workday application is: the wizard's active step, and whether a sign-in,
+# create-account or verify-your-email screen is showing.
+_WORKDAY_STATE_JS = r"""() => {
+  const q = id => document.querySelector(`[data-automation-id="${id}"]`);
+  const active = q('progressBarActiveStep');
+  const text = (document.body.innerText || '').slice(0, 20000);
+  return {
+    step: active ? active.innerText.replace(/\s+/g, ' ').trim() : null,
+    sign_in_form: !!(q('signInContent') || q('signInFormo') || q('createAccountSubmitButton') ||
+                     document.querySelector('input[type=password]')),
+    verify_email: /verify (your )?(email|account)|verification (email|link)|check your (email|inbox)/i.test(text),
+    start_page: !!(q('applyManually') || q('autofillWithResume')),
+  };
+}"""
+
+
+def _signed_in(state: dict[str, Any]) -> bool:
+    step = (state.get("step") or "").lower()
+    on_signin_step = "sign in" in step or "create account" in step
+    return bool(step) and not on_signin_step and not state.get("sign_in_form")
+
+
+async def wait_for_signin(job_id: str, timeout_s: int) -> dict[str, Any]:
+    """Watch an assisted (Workday) application until the user is past account creation,
+    email verification and sign-in. Never reads the user's email or password."""
+    sess = _sessions.get(job_id)
+    if not sess or sess.page.is_closed():
+        return {"signed_in": False, "state": "closed",
+                "next": "The application window is closed. Call open_application again."}
+    page, state = sess.page, {}
+    deadline = asyncio.get_running_loop().time() + max(timeout_s, 1)
+    while True:
+        try:
+            state = await page.evaluate(_WORKDAY_STATE_JS)
+        except Exception:  # noqa: BLE001 - mid-navigation; try again
+            state = {}
+        if _signed_in(state):
+            return {"signed_in": True, "step": state["step"], "url": page.url,
+                    "next": "Signed in. The wizard is open at this step."}
+        if asyncio.get_running_loop().time() >= deadline:
+            break
+        await page.wait_for_timeout(2000)
+    if state.get("verify_email"):
+        hint = ("Waiting for email verification. Click the link in Workday's email, then sign in "
+                "in this browser window (the link may open in your normal browser instead).")
+    elif state.get("sign_in_form"):
+        hint = "Waiting for you to create the account or sign in."
+    elif state.get("start_page"):
+        hint = "Waiting for you to choose Apply Manually or Autofill with Resume."
+    else:
+        hint = "Still waiting."
+    return {"signed_in": False, "step": state.get("step"), "url": page.url,
+            "next": hint + " Call wait_for_signin again to keep waiting."}
 
 
 async def open_assisted(job: dict[str, Any]) -> str:

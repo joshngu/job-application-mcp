@@ -478,3 +478,39 @@ Diligence Search Agent | Python                 December 2025 - Present
     assert _current_company(joshua_like) == "Borel Creative Services"
     assert _current_company(extract_text(FIXTURE)) == "Acme Payments"  # "Title - Company" above dates
     assert _current_company("EXPERIENCE\nAcme  2019 - 2021\n") is None
+
+
+def test_wait_for_workday_signin():
+    import asyncio
+    pw = pytest.importorskip("playwright.async_api")
+    html = (Path(__file__).parent / "fixtures" / "workday_signin.html").read_text(encoding="utf-8")
+
+    async def run():
+        async with pw.async_playwright() as p:
+            try:
+                browser = await p.chromium.launch()
+            except Exception as e:  # noqa: BLE001
+                pytest.skip(f"chromium unavailable: {e}")
+            page = await browser.new_page()
+            await page.set_content(html)
+            apply._sessions["workday:acme:JR1"] = apply.Session(page, {"id": "workday:acme:JR1"}, [])
+            try:
+                # Password inputs are never enumerated, so they can't be filled or reported.
+                assert all(f["kind"] != "password" and "password" not in f["label"].lower()
+                           for f in await page.evaluate(apply._ENUMERATE_JS))
+
+                r = await apply.wait_for_signin("workday:acme:JR1", 1)
+                assert r["signed_in"] is False and "create the account or sign in" in r["next"]
+
+                await page.evaluate("toVerify()")
+                r = await apply.wait_for_signin("workday:acme:JR1", 1)
+                assert r["signed_in"] is False and "email verification" in r["next"]
+
+                await page.evaluate("setTimeout(toStep2, 500)")  # user finishes while we wait
+                r = await apply.wait_for_signin("workday:acme:JR1", 10)
+                assert r["signed_in"] is True and "My Information" in r["step"]
+            finally:
+                apply._sessions.pop("workday:acme:JR1", None)
+                await browser.close()
+
+    asyncio.run(run())
