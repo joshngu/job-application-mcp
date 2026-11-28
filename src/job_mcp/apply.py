@@ -177,6 +177,7 @@ SUCCESS_RE = re.compile(r"thank you|thanks for applying|application (has been )?
 class Session:
     def __init__(self, page: Any, job: dict[str, Any], fields: list[dict[str, Any]]):
         self.page, self.job, self.fields = page, job, fields
+        self.uploaded: dict[str, str] = {}  # field key -> file attached in this session
 
 
 _pw = None
@@ -260,12 +261,29 @@ ALIASES = {
 }
 
 
+US_STATES = dict(zip(
+    "AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH "
+    "NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY".split(),
+    ["Alabama", "Alaska", "Arizona", "Arkansas", "California", "Colorado", "Connecticut",
+     "Delaware", "District of Columbia", "Florida", "Georgia", "Hawaii", "Idaho", "Illinois",
+     "Indiana", "Iowa", "Kansas", "Kentucky", "Louisiana", "Maine", "Maryland", "Massachusetts",
+     "Michigan", "Minnesota", "Mississippi", "Missouri", "Montana", "Nebraska", "Nevada",
+     "New Hampshire", "New Jersey", "New Mexico", "New York", "North Carolina", "North Dakota",
+     "Ohio", "Oklahoma", "Oregon", "Pennsylvania", "Rhode Island", "South Carolina",
+     "South Dakota", "Tennessee", "Texas", "Utah", "Vermont", "Virginia", "Washington",
+     "West Virginia", "Wisconsin", "Wyoming"]))
+CITY_STATE_RE = re.compile(r"^\s*([^,]+),\s*([A-Za-z]{2})\s*$")
+
+
 def _variants(value: str) -> list[str]:
     v = _norm(value)
     for group in ALIASES.values():
         normed = [_norm(g) for g in group]
         if v in normed:
             return [v] + [g for g in normed if g != v]
+    m = CITY_STATE_RE.match(value)
+    if m and m.group(2).upper() in US_STATES:  # "Houston, TX" also matches "Houston, Texas, ..."
+        return [v, _norm(f"{m.group(1)} {US_STATES[m.group(2).upper()]}")]
     return [v]
 
 
@@ -276,19 +294,27 @@ def _as_choice(value: Any) -> Any:
     return value
 
 
-def _pick_option(options: list[str], value: str) -> str | None:
-    """Exact (or alias) match first, then substring containment."""
+def _option_matches(options: list[str], value: str) -> list[str]:
+    """Options that fit `value`: an exact (or alias) match alone if there is one,
+    otherwise every option containing it (or contained in it)."""
     vs = [v for v in _variants(str(value)) if v]
     for v in vs:
         for o in options:
             if _norm(o) == v:
-                return o
+                return [o]
     for v in vs:
-        for o in options:
-            no = _norm(o)
-            if no and (v in no or (len(no) > 3 and no in v)):
-                return o
-    return None
+        hits = [o for o in options if (no := _norm(o)) and (v in no or (len(no) > 3 and no in v))]
+        if hits:
+            return list(dict.fromkeys(hits))
+    return []
+
+
+def _pick_option(options: list[str], value: str) -> str | None:
+    """The single option that fits `value`, or None when none or several do:
+    "University of Houston" must not silently become "...- Clear Lake" when
+    "...- Main Campus" is also listed."""
+    hits = _option_matches(options, value)
+    return hits[0] if len(hits) == 1 else None
 
 
 async def _visible_options(page: Any, wait_ms: int) -> tuple[Any, list[str]]:
@@ -352,8 +378,15 @@ async def _fill_field(page: Any, f: dict[str, Any], value: Any) -> str | None:
             return opt
         if kind == "combobox":
             await loc.click(timeout=3000)
-            await loc.fill(str(value), timeout=3000)
+            query = str(value)
+            await loc.fill(query, timeout=3000)
             opts, texts = await _visible_options(page, 3000)  # async typeaheads (places APIs)
+            if not texts and "," in query:
+                # Place searches often find nothing for "Houston, TX" but do for "Houston".
+                query = query.split(",")[0].strip()
+                await loc.fill(query, timeout=3000)
+                opts, texts = await _visible_options(page, 3000)
+            f["_seen"] = texts
             choice = _pick_option(texts, str(value)) if texts else None
             if not choice:
                 # Typed text may not filter well ("United States" vs "USA"):
@@ -361,13 +394,14 @@ async def _fill_field(page: Any, f: dict[str, Any], value: Any) -> str | None:
                 await loc.fill("", timeout=3000)
                 await loc.press("ArrowDown")
                 full_opts, full = await _visible_options(page, 1500)
+                f["_seen"] = full or texts
                 full_choice = _pick_option(full, str(value)) if full else None
                 if full_choice:
                     opts, texts, choice = full_opts, full, full_choice
                 elif texts:
                     # Restore the typed query and take the typeahead's top suggestion;
                     # the returned value makes the guess visible for review.
-                    await loc.fill(str(value), timeout=3000)
+                    await loc.fill(query, timeout=3000)
                     opts, texts = await _visible_options(page, 3000)
                 if not texts:
                     await page.keyboard.press("Escape")
@@ -376,10 +410,93 @@ async def _fill_field(page: Any, f: dict[str, Any], value: Any) -> str | None:
             await opts.nth(texts.index(pick)).click(timeout=3000)
             return pick
         await loc.fill(str(value), timeout=3000)
-        return str(value)
+        await loc.press("Tab")  # blur: suggestion-only boxes discard typed text here
+        await page.wait_for_timeout(300)
+        got = await loc.input_value()
+        if got.strip() or kind != "text":
+            return got
+        # Cleared on blur: a location-style box that only keeps a picked suggestion.
+        picked = await _pick_suggestion(page, loc, str(value))
+        if picked:
+            f["_suggested"] = True
+        return picked
     except Exception as e:  # noqa: BLE001
         log.warning("fill failed for %r: %s", f.get("label"), e)
         return None
+
+
+_SUGGESTIONS_JS = r"""(el) => {
+  // Visible text-only elements near the input that look like suggestions.
+  const junk = /no .* found|try (entering|another)|loading|searching/i;
+  for (let p = el.parentElement, i = 0; p && i < 4; p = p.parentElement, i++) {
+    // Stay inside this field's own widget: stop before reaching another field.
+    if ([...p.querySelectorAll('input, select, textarea')].some(x =>
+        x !== el && x.type !== 'hidden' && x.offsetParent)) break;
+    const leaves = [...p.querySelectorAll('div, li, span, [role=option]')].filter(n =>
+      n.offsetParent && n.children.length === 0 && (n.innerText || '').trim() && !junk.test(n.innerText) &&
+      !n.closest('label > div:first-child'));
+    if (leaves.length) {
+      leaves.forEach((n, j) => n.setAttribute('data-jobmcp-sugg', String(j)));
+      return leaves.map(n => n.innerText.trim());
+    }
+  }
+  return [];
+}"""
+
+
+async def _pick_suggestion(page: Any, loc: Any, value: str) -> str | None:
+    """Type into a suggestion box ("Houston" for "Houston, TX") and click the match."""
+    query = value.split(",")[0].strip()
+    await loc.click(timeout=3000)
+    await loc.fill("", timeout=3000)
+    await loc.press_sequentially(query, delay=40)
+    texts: list[str] = []
+    for _ in range(12):  # suggestions arrive from a places API
+        await page.wait_for_timeout(250)
+        texts = [t for t in await loc.evaluate(_SUGGESTIONS_JS) if _norm(t) != _norm(query)]
+        if texts:
+            break
+    choice = _pick_option(texts, value) if texts else None
+    if not choice:
+        return None
+    await page.locator(f'[data-jobmcp-sugg="{texts.index(choice)}"]').first.click(timeout=3000)
+    await page.wait_for_timeout(300)
+    return choice if (await loc.input_value()).strip() else None
+
+
+PARSING_RE = re.compile(r"(analy[sz]ing|parsing|reading|processing) (your )?(resume|cv|file)", re.I)
+_PARSING_JS = r"""(src) => { const rx = new RegExp(src, 'i');
+  return [...document.querySelectorAll('body *')].some(n =>
+    n.offsetParent && n.children.length === 0 && rx.test(n.innerText || '')); }"""
+
+
+async def _settle_resume_parse(page: Any, timeout_ms: int = 20000) -> None:
+    """Wait while the site reads the uploaded resume: it fills fields itself and would
+    overwrite answers typed before it finishes."""
+    await page.wait_for_timeout(800)
+    for _ in range(timeout_ms // 500):
+        if not await page.evaluate(_PARSING_JS, PARSING_RE.pattern):
+            return
+        await page.wait_for_timeout(500)
+
+
+_VALUES_JS = r"""() => [...document.querySelectorAll('input[data-jobmcp], textarea[data-jobmcp]')]
+  .filter(e => e.offsetParent && !['file', 'checkbox', 'radio', 'hidden'].includes(e.type) && e.value.trim())
+  .map(e => [e.getAttribute('data-jobmcp'), e.value])"""
+
+
+def _failure(f: dict[str, Any], value: Any) -> dict[str, Any]:
+    """Why a field didn't fill, with the choices available so the answer can be fixed."""
+    out: dict[str, Any] = {"field": f["label"]}
+    opts = [o["label"] if isinstance(o, dict) else o for o in (f.get("options") or [])] or f.get("_seen") or []
+    if opts:
+        wanted = value if isinstance(value, list) else [value]
+        ambiguous = {str(w): m for w in wanted if len(m := _option_matches(opts, str(_as_choice(w)))) > 1}
+        if ambiguous:
+            out["ambiguous"] = ambiguous  # several options fit; answer with the exact one
+        else:
+            out["options"] = opts[:40]
+    return out
 
 
 def _write_cover_letter(job: dict[str, Any], text: str) -> Path:
@@ -459,7 +576,14 @@ async def fill_form(job: dict[str, Any], profile: dict[str, Any], answers: dict[
     filled, failed, unanswered_required = [], [], []
     cover_file = _write_cover_letter(job, cover_letter) if cover_letter else None
 
-    for f in sess.fields:
+    # Files first, then let the site finish reading the resume before typing anything.
+    ordered = sorted(sess.fields, key=lambda f: f["kind"] != "file")
+    filled_keys: set[str] = set()
+    parse_pending = False
+    for f in ordered:
+        if parse_pending and f["kind"] != "file":
+            await _settle_resume_parse(page)
+            parse_pending = False
         std, val = _standard_value(f, profile)
         value = _match_answer(f, answers)
         if value is None:
@@ -473,17 +597,34 @@ async def fill_form(job: dict[str, Any], profile: dict[str, Any], answers: dict[
             if f["required"]:
                 unanswered_required.append(f["label"])
             continue
+        if f["kind"] == "file" and sess.uploaded.get(f["key"]) == str(value):
+            # ATS widgets swap the file input for a "name.pdf  x" chip after upload, so a
+            # second fill (to fix one answer) must not try to upload again.
+            filled.append({"field": f["label"], "value": Path(str(value)).name, "note": "already attached"})
+            filled_keys.add(f["key"])
+            continue
         got = await _fill_field(page, f, value)
+        if got is not None and f["kind"] == "file":
+            sess.uploaded[f["key"]] = str(value)
+            parse_pending = True
         if got is None:
-            failed.append(f["label"])
+            failed.append(_failure(f, value))
         else:
+            filled_keys.add(f["key"])
             entry = {"field": f["label"], "value": got}
             asked = ", ".join(str(_as_choice(v)) for v in (value if isinstance(value, list) else [value]))
-            if (f["kind"] in ("select", "combobox", "radio", "checkbox_group", "button_group")
-                    and _norm(got) != _norm(asked)):
+            if ((f["kind"] in ("select", "combobox", "radio", "checkbox_group", "button_group")
+                 or f.pop("_suggested", False)) and _norm(got) != _norm(asked)):
                 entry["requested"] = value  # fuzzy pick: confirm with the user
             filled.append(entry)
         await page.wait_for_timeout(150)
+
+    if parse_pending:
+        await _settle_resume_parse(page)
+    # Values the site put in by itself (resume parsers guess "current company" etc.).
+    labels = {f["key"]: f["label"] for f in sess.fields}
+    set_by_site = [{"field": labels[k], "value": v} for k, v in await page.evaluate(_VALUES_JS)
+                   if k in labels and k not in filled_keys]
 
     shots = db.data_dir() / "screenshots"
     shots.mkdir(exist_ok=True)
@@ -495,6 +636,10 @@ async def fill_form(job: dict[str, Any], profile: dict[str, Any], answers: dict[
         "screenshot": str(shot), "cover_letter_file": str(cover_file) if cover_file else None,
         "submitted": False,
     }
+    if set_by_site:
+        # Not from the profile or answers: check each with the user, and overwrite or
+        # clear wrong ones by answering those fields.
+        result["set_by_site"] = set_by_site
     if not submit:
         result["next"] = ("Form filled in the open browser window. Review it, fix anything listed in "
                           "failed/unanswered_required, then press Submit yourself (or call "

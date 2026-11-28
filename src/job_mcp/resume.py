@@ -111,6 +111,23 @@ def _years_of_experience(text: str) -> float | None:
     return round(total / 12, 1)
 
 
+def _current_company(text: str) -> str | None:
+    """Employer of the first work entry dated "- Present" (projects and school excluded).
+    Handles "Acme Corp      Sept 2026 - Present" and "Engineer - Acme Corp" above a date line."""
+    lines = [ln.strip() for ln in _work_text(text).splitlines()]
+    for i, ln in enumerate(lines):
+        m = DATE_RANGE_RE.search(ln)
+        if not m or not m.group("now"):
+            continue
+        before = re.sub(r"[\s|,–—-]+$", "", ln[:m.start()]).strip()
+        candidate = before or next((lines[j] for j in range(i - 1, -1, -1) if lines[j]), "")
+        parts = [p.strip() for p in re.split(r"\s+(?:-|–|—|at|@|\|)\s+|\s{3,}", candidate) if p.strip()]
+        employer = [p for p in parts if not TITLE_WORDS.search(p)]
+        if employer:
+            return employer[0]
+    return None
+
+
 def parse_resume(text: str) -> dict[str, Any]:
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     email = EMAIL_RE.search(text)
@@ -147,6 +164,7 @@ def parse_resume(text: str) -> dict[str, Any]:
         "linkedin": linkedin,
         "github": github,
         "website": None,
+        "current_company": _current_company(text),
         "location": None,
         "skills": extract_skills(text),
         "past_titles": titles[:8],

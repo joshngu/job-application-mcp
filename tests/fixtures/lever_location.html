@@ -1,0 +1,27 @@
+<!-- Trimmed copy of Lever's location box (Nov 2026): typed text is discarded on blur
+     unless a suggestion is clicked. -->
+<html><body><form>
+  <label><div>Full name <span>✱</span></div><div><input name="name" required></div></label>
+  <label><div>Current location <span>✱</span></div><div>
+    <input id="location-input" type="text" name="location" required>
+    <input id="selected-location" type="hidden" name="selectedLocation">
+    <div><div id="results"></div><div style="display:none">No location found. Try entering a different location</div></div>
+  </div></label>
+</form>
+<script>
+  const box = document.getElementById('location-input'), results = document.getElementById('results');
+  const places = ['Houston, TX, USA', 'Houston, MS, USA', 'Houston, BC, CAN'];
+  let picked = false;
+  box.addEventListener('input', () => {
+    picked = false;
+    setTimeout(() => {
+      results.innerHTML = '';
+      places.filter(p => box.value && p.toLowerCase().startsWith(box.value.toLowerCase())).forEach(p => {
+        const d = document.createElement('div'); d.textContent = p;
+        d.addEventListener('mousedown', () => { box.value = p; picked = true; results.innerHTML = ''; });
+        results.appendChild(d);
+      });
+    }, 300);
+  });
+  box.addEventListener('blur', () => setTimeout(() => { if (!picked) box.value = ''; }, 50));
+</script></body></html>

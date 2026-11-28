@@ -19,6 +19,12 @@ from .text import extract_skills, tokenize
 
 WEIGHTS = {"text": 0.40, "skills": 0.30, "title": 0.20, "location": 0.10}
 MIN_SAMPLE = 5  # described postings needed before their median stands in for pending ones
+# Skill coverage is smoothed toward a typical value: matching the only skill a posting
+# mentions ("sales" in a recruiter ad) shouldn't count like matching all ten of an
+# engineering posting's. coverage = (matched + PRIOR * WEIGHT) / (found + WEIGHT)
+SKILL_PRIOR, SKILL_PRIOR_WEIGHT = 0.3, 3
+# Listing placeholders that say nothing about where the job is ("2 Locations").
+UNKNOWN_LOCATION_RE = re.compile(r"^\s*(\d+\s+locations?|multiple locations|various)?\s*$", re.I)
 
 SENIOR_RE = re.compile(r"\b(senior|sr\.?|staff|principal|lead|head of|director|vp|manager)\b", re.I)
 JUNIOR_RE = re.compile(r"\b(intern|internship|junior|jr\.?|entry[- ]level|new grad|graduate|apprentice)\b", re.I)
@@ -122,7 +128,9 @@ def _location_score(job: dict[str, Any], profile: dict[str, Any]) -> float:
     jl = (job.get("location") or "").lower()
     if not locs:
         return 0.5  # no preference stated
-    return 1.0 if any(l in jl for l in locs) else 0.0
+    if any(l in jl for l in locs):
+        return 1.0
+    return 0.5 if UNKNOWN_LOCATION_RE.match(jl) else 0.0  # "2 Locations": not known yet
 
 
 def _median(xs: list[float], default: float) -> float:
@@ -195,7 +203,8 @@ def rank(jobs: list[dict[str, Any]], profile: dict[str, Any], *, remote_only: bo
         matched = sorted(job_skills & my_skills)
         parts = {
             "text": min(1.0, _cos(me, v) * 2.5),  # raw cosines are small; rescale
-            "skills": len(matched) / len(job_skills) if job_skills else 0.3,
+            "skills": (len(matched) + SKILL_PRIOR * SKILL_PRIOR_WEIGHT)
+                      / (len(job_skills) + SKILL_PRIOR_WEIGHT),
             "title": _title_score(j["title"], wanted_titles),
             "location": _location_score(j, profile),
         }

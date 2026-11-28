@@ -109,10 +109,13 @@ def load_resume(path: str) -> dict[str, Any]:
 
 
 @mcp.tool()
-def find_resumes(folder: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
+def find_resumes(folder: str | None = None, limit: int = 40) -> list[dict[str, Any]]:
     """List resume versions on disk (PDF/DOCX/TXT/MD with resume, résumé or CV in the
     name), newest first. Searches `folder`, or Downloads, Documents and Desktop.
-    Pick the version that best fits a job and pass it to fill_application(resume_path=...)."""
+    Browser re-downloads ("Resume (3).pdf", "Copy of Resume.pdf") are collapsed into
+    their newest file, with `copies` counting the rest. Names usually say what a
+    version was tailored for (e.g. "Palantir_FDE_..."). Pick the best fit and pass it
+    to fill_application(resume_path=...)."""
     roots = [Path(folder).expanduser()] if folder else \
         [Path.home() / d for d in ("Downloads", "Documents", "Desktop")]
     name_re = re.compile(r"resume|résumé|\bcv\b|_cv|cv_", re.I)
@@ -125,9 +128,20 @@ def find_resumes(folder: str | None = None, limit: int = 20) -> list[dict[str, A
                 continue
             if p.suffix.lower() in RESUME_SUFFIXES and name_re.search(p.stem) and p.is_file():
                 found[p.resolve()] = p.stat().st_mtime
-    newest = sorted(found.items(), key=lambda kv: -kv[1])[:limit]
-    return [{"path": str(p), "name": p.name,
-             "modified": datetime.fromtimestamp(t).strftime("%Y-%m-%d %H:%M")} for p, t in newest]
+    versions: dict[str, list[tuple[Path, float]]] = {}
+    for p, t in found.items():
+        versions.setdefault(_version_key(p), []).append((p, t))
+    groups = sorted((sorted(v, key=lambda pt: -pt[1]) for v in versions.values()), key=lambda v: -v[0][1])
+    return [{"path": str(v[0][0]), "name": v[0][0].name, "copies": len(v) - 1,
+             "modified": datetime.fromtimestamp(v[0][1]).strftime("%Y-%m-%d %H:%M")}
+            for v in groups[:limit]]
+
+
+def _version_key(p: Path) -> str:
+    """'Copy of Resume (2) (1).pdf' and 'Resume.pdf' are the same version."""
+    stem = re.sub(r"^(copy of\s+)+", "", p.stem, flags=re.I)
+    stem = re.sub(r"(\s*\(\d+\))+$", "", stem)
+    return f"{p.parent}/{stem.strip().lower()}{p.suffix.lower()}"
 
 
 @mcp.tool()

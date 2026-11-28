@@ -396,3 +396,85 @@ def test_removing_a_company_hides_its_jobs():
                     {**_job(2, "Engineer", "python"), "source": "ashby", "company": "other", "id": "ashby:other:2"}])
     db.remove_companies("ashby", ["ramp"])
     assert [j["id"] for j in db.active_jobs()] == ["ashby:other:2"]
+
+
+def test_skill_coverage_is_smoothed_for_tiny_samples():
+    profile = {"skills": ["sales", "python", "sql", "react", "aws", "docker"], "resume_text": "x"}
+    recruiter = {**_job(1, "Recruiter", "sales"), "skills": ["sales"]}
+    engineer = {**_job(2, "Engineer", "x"), "skills": ["python", "sql", "react", "aws", "docker"]}
+    by_id = {r["job_id"]: r["why"]["components"]["skills"] for r in matching.rank([recruiter, engineer], profile)}
+    assert by_id["t:1"] < by_id["t:2"]           # 1 of 1 is weaker evidence than 5 of 5
+    assert by_id["t:1"] == pytest.approx(0.475, abs=0.01)  # components are rounded; (1 + 0.3*3) / (1 + 3)
+
+
+def test_placeholder_location_is_unknown_not_a_miss():
+    prof = {"desired_locations": ["New York"], "remote_ok": True}
+    assert matching._location_score({"location": "2 Locations"}, prof) == 0.5
+    assert matching._location_score({"location": "Austin, TX"}, prof) == 0.0
+    assert matching._location_score({"location": "New York, NY"}, prof) == 1.0
+
+
+def test_picker_refuses_ambiguous_matches():
+    opts = ["Sam Houston State University", "University of Houston - Clear Lake",
+            "University of Houston - Downtown", "University of Houston - Main Campus"]
+    assert apply._pick_option(opts, "University of Houston") is None
+    assert apply._pick_option(opts, "University of Houston - Main Campus") == "University of Houston - Main Campus"
+    assert apply._pick_option(["Yes", "No"], "Yes") == "Yes"
+    assert apply._pick_option(["Houston, Texas, United States", "Houston, Scotland, United Kingdom"],
+                              "Houston, TX") == "Houston, Texas, United States"
+    fail = apply._failure({"label": "School", "kind": "select", "options": opts}, "University of Houston")
+    assert len(fail["ambiguous"]["University of Houston"]) == 3
+    fail = apply._failure({"label": "Grad", "kind": "combobox", "_seen": ["Spring 2027", "Fall 2027"]}, "May 2027")
+    assert fail == {"field": "Grad", "options": ["Spring 2027", "Fall 2027"]}
+
+
+def test_find_resumes_collapses_browser_copies(tmp_path):
+    import os, time
+    from job_mcp import server
+    for i, name in enumerate(["Resume.pdf", "Resume (1).pdf", "Resume (2).pdf", "Copy of Resume (2) (1).pdf",
+                              "Palantir_FDE_Resume.pdf", "Palantir_FDE_Resume (1).pdf"]):
+        f = tmp_path / name
+        f.write_bytes(b"%PDF")
+        os.utime(f, (time.time() + i, time.time() + i))
+    got = {r["name"]: r["copies"] for r in server.find_resumes(str(tmp_path))}
+    assert got == {"Palantir_FDE_Resume (1).pdf": 1, "Copy of Resume (2) (1).pdf": 3}
+
+
+def test_suggestion_only_text_box_picks_a_suggestion():
+    import asyncio
+    pw = pytest.importorskip("playwright.async_api")
+    html = (Path(__file__).parent / "fixtures" / "lever_location.html").read_text(encoding="utf-8")
+
+    async def run():
+        async with pw.async_playwright() as p:
+            try:
+                browser = await p.chromium.launch()
+            except Exception as e:  # noqa: BLE001
+                pytest.skip(f"chromium unavailable: {e}")
+            page = await browser.new_page()
+            await page.set_content(html)
+            fields = {f["label"]: f for f in await page.evaluate(apply._ENUMERATE_JS)}
+            loc = next(f for label, f in fields.items() if label.startswith("Current location"))
+            name = next(f for label, f in fields.items() if label.startswith("Full name"))
+            assert await apply._fill_field(page, name, "Pat Lee") == "Pat Lee"   # plain box unaffected
+            assert await apply._fill_field(page, loc, "Houston, TX") == "Houston, TX, USA"
+            assert loc.get("_suggested") is True
+            assert await page.locator("#location-input").input_value() == "Houston, TX, USA"
+            await browser.close()
+
+    asyncio.run(run())
+
+
+def test_current_company_from_present_role():
+    from job_mcp.resume import _current_company
+    joshua_like = """EXPERIENCE
+Rice Management Company             January 2026 - May 2026
+Investment Technology Intern          Houston, TX
+Borel Creative Services             September 2026 - Present
+Founder            Houston, TX
+PROJECTS
+Diligence Search Agent | Python                 December 2025 - Present
+"""
+    assert _current_company(joshua_like) == "Borel Creative Services"
+    assert _current_company(extract_text(FIXTURE)) == "Acme Payments"  # "Title - Company" above dates
+    assert _current_company("EXPERIENCE\nAcme  2019 - 2021\n") is None
