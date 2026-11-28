@@ -74,3 +74,11 @@ def test_summary_and_follow_ups():
     assert s["applied"] == 3 and s["heard_back"] == 1 and s["response_rate"] == 0.33
     assert [f["company"] for f in s["follow_ups"]] == ["Old Co"]
     assert s["by_status"] == {"submitted": 2, "assessment": 1}
+
+
+def test_email_sync_instructions_tool():
+    from datetime import date, timedelta
+    text = server.email_sync_instructions()
+    since = (date.today() - timedelta(days=2)).strftime("%Y/%m/%d")
+    assert f"after:{since}" in text and "only READ email" in text
+    assert "after:2026/08/01" in server.email_sync_instructions("2026/08/01")

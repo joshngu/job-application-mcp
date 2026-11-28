@@ -8,7 +8,7 @@ import re
 import shutil
 import sys
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator, Literal
 
@@ -552,6 +552,16 @@ date, and "gmail:<message id> | <subject>" as evidence; don't copy message bodie
 4. Finish with application_summary and a short list of what changed, plus anything you
    skipped because you weren't sure.
 """
+
+
+@mcp.tool()
+def email_sync_instructions(since: str | None = None) -> str:
+    """Step-by-step instructions for updating the application tracker from the user's
+    email (read-only). Call this, then follow the instructions: it's how a scheduled
+    daily sync or a back-fill runs, since a model can't start an MCP prompt itself.
+    since: YYYY/MM/DD to search from; default 2 days ago."""
+    since = since or (date.today() - timedelta(days=2)).strftime("%Y/%m/%d")
+    return sync_applications_from_email(since)
 
 
 def main() -> None:
