@@ -1,0 +1,22 @@
+Jordan Rivera
+jordan.rivera@example.com | (555) 123-4567 | linkedin.com/in/jordanrivera | github.com/jrivera
+
+SUMMARY
+Backend software engineer with 5 years building distributed systems and data pipelines in Python and Go.
+
+EXPERIENCE
+Senior Software Engineer - Acme Payments
+2022 - Present
+- Built event-driven microservices in Python and Go on AWS (ECS, Lambda), Kafka, PostgreSQL.
+- Led migration to Kubernetes with Terraform; set up CI/CD with GitHub Actions.
+
+Software Engineer - DataCo
+2019 - 2022
+- Designed ETL data pipelines with Airflow and Spark; REST APIs in FastAPI and Django.
+- Improved observability with Datadog and Prometheus.
+
+SKILLS
+Python, Go, SQL, Docker, Kubernetes, AWS, Terraform, Kafka, PostgreSQL, Redis, React
+
+EDUCATION
+B.S. Computer Science, State University, 2019

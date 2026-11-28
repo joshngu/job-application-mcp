@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "job-application": {
+      "command": ".venv/Scripts/job-application-mcp.exe"
+    }
+  }
+}
