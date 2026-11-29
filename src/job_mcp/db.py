@@ -339,7 +339,12 @@ def get_application(job_id: str) -> dict[str, Any] | None:
 
 
 def list_applications(status: str | None = None, company: str | None = None) -> list[dict[str, Any]]:
+    # applied_at: the first event showing it was actually sent (a drafted or filled form
+    # hasn't been applied to yet).
     q = """SELECT a.job_id, a.status, a.notes, a.resume_path, a.created_at, a.updated_at,
+                  (SELECT MIN(e.at) FROM application_events e WHERE e.job_id = a.job_id
+                     AND e.status IN ('submitted', 'assessment', 'interviewing', 'rejected', 'offer')
+                  ) AS applied_at,
                   j.company, j.title, j.url, j.source
            FROM applications a JOIN jobs j ON j.id = a.job_id"""
     args: tuple = ()

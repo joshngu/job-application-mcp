@@ -119,7 +119,8 @@ WORKDAY_URL_RE = re.compile(
     r"(?:[a-z]{2}-[A-Z]{2}/)?(?P<site>[\w-]+)", re.I)
 WORKDAY_TOKEN_RE = re.compile(r"^[\w-]+/wd\d+/[\w-]+$", re.I)
 WORKDAY_PAGE = 20              # the API's maximum page size
-WORKDAY_PAGES_PER_QUERY = 2    # newest 40 postings per search
+WORKDAY_PAGES_PER_QUERY = 2    # top 40 postings per search...
+WORKDAY_MAX_REQUESTS = 8       # ...but at most this many listing requests per board (~2 min)
 # Workday allows roughly 5 requests a minute per IP, then answers 429 for about a
 # minute. Stay under it: at most 4 requests per host in any 60 seconds.
 WORKDAY_RATE = (4, 60.0)
@@ -190,8 +191,11 @@ async def fetch_workday(client: httpx.AsyncClient, token: str, queries: list[str
     tenant, site, host, api = _workday_urls(token)
     known = known or {}
     found: dict[str, dict] = {}
-    for q in queries or [""]:
-        for page in range(WORKDAY_PAGES_PER_QUERY):
+    queries = list(dict.fromkeys(q.strip() for q in queries or [] if q.strip())) or [""]
+    # Every desired title gets searched; with many titles, fewer pages each.
+    pages = max(1, min(WORKDAY_PAGES_PER_QUERY, WORKDAY_MAX_REQUESTS // len(queries)))
+    for q in queries:
+        for page in range(pages):
             r = await _polite(client, "POST", f"{api}/jobs", json={
                 "appliedFacets": {}, "limit": WORKDAY_PAGE, "offset": page * WORKDAY_PAGE,
                 "searchText": q})
@@ -258,11 +262,14 @@ def client() -> httpx.AsyncClient:
 
 async def fetch_boards(boards: list[tuple[str, str]], concurrency: int = 8,
                        workday_queries: list[str] | None = None,
-                       workday_known: dict[str, dict[str, Job]] | None = None
+                       workday_known: dict[str, dict[str, Job]] | None = None,
+                       on_board: Callable[[str, str, list[Job]], Awaitable[None]] | None = None
                        ) -> tuple[dict[tuple[str, str], list[Job]], dict[str, str]]:
     """Fetch many (source, token) boards concurrently. Returns (results, errors).
     Workday boards are searched with `workday_queries` (big employers list thousands);
-    `workday_known` maps token -> already-stored postings so they aren't re-fetched."""
+    `workday_known` maps token -> already-stored postings so they aren't re-fetched.
+    `on_board(source, token, jobs)` runs as each board finishes, so results are saved
+    even if a slow board never completes."""
     sem = asyncio.Semaphore(concurrency)
     results: dict[tuple[str, str], list[Job]] = {}
     errors: dict[str, str] = {}
@@ -276,6 +283,8 @@ async def fetch_boards(boards: list[tuple[str, str]], concurrency: int = 8,
                             c, token, workday_queries, (workday_known or {}).get(token))
                     else:
                         results[(source, token)] = await BOARD_FETCHERS[source](c, token)
+                    if on_board:
+                        await on_board(source, token, results[(source, token)])
                 except Exception as e:  # noqa: BLE001 - report per-board failures
                     errors[f"{source}:{token}"] = f"{type(e).__name__}: {e}"[:200]
 

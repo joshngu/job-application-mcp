@@ -128,6 +128,30 @@ def _current_company(text: str) -> str | None:
     return None
 
 
+_SEASON_MONTH = {"spring": 5, "summer": 8, "fall": 12, "autumn": 12, "winter": 12}
+GRADUATION_RE = re.compile(
+    r"(?:expected\s+(?:graduation(?:\s+date)?\s*:?\s*)?|graduat(?:ion|ing)(?:\s+date)?\s*:?\s*|"
+    r"anticipated\s*:?\s*|class of\s+)"
+    rf"(?:(?P<season>spring|summer|fall|autumn|winter)\s+|(?P<month>{_MONTH})\s+|(?P<num>\d{{1,2}})/)?"
+    r"(?P<year>20\d{2})", re.I)
+
+
+def _graduation_date(text: str) -> str | None:
+    """'Expected Graduation: Spring 2027' -> '2027-05' (seasons map to the usual month)."""
+    m = GRADUATION_RE.search(text)
+    if not m:
+        return None
+    if m["season"]:
+        month = _SEASON_MONTH[m["season"].lower()]
+    elif m["month"]:
+        month = _MONTHS[m["month"][:3].lower()]
+    elif m["num"] and 1 <= int(m["num"]) <= 12:
+        month = int(m["num"])
+    else:
+        month = 5
+    return f"{m['year']}-{month:02d}"
+
+
 def parse_resume(text: str) -> dict[str, Any]:
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     email = EMAIL_RE.search(text)
@@ -169,6 +193,7 @@ def parse_resume(text: str) -> dict[str, Any]:
         "skills": extract_skills(text),
         "past_titles": titles[:8],
         "years_experience": _years_of_experience(text),
+        "graduation_date": _graduation_date(text),  # YYYY-MM; checked against postings' windows
         # Preferences: filled by the user/LLM via update_profile.
         "desired_titles": titles[:3],
         "desired_locations": [],

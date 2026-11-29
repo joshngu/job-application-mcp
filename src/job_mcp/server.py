@@ -3,16 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import functools
+import inspect
+import json
 import logging
 import re
 import shutil
 import sys
+import time
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator, Literal
 
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Image, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp_types import TextContent
 
 from . import apply as applier
 from . import db, matching, sources
@@ -53,6 +59,52 @@ mcp = MCPServer(
 )
 
 
+log = logging.getLogger("job_mcp")
+
+
+def _explain(e: Exception) -> str:
+    if isinstance(e, (ValueError, FileNotFoundError, KeyError, PermissionError)):
+        return str(e)
+    # Browser and network failures: name them, so the model can say what went wrong
+    # instead of a bare "Error executing tool".
+    return f"{type(e).__name__}: {str(e).splitlines()[0][:400] if str(e) else 'no details'}"
+
+
+def _log_failure(name: str, e: Exception) -> None:
+    if isinstance(e, (ValueError, FileNotFoundError)):
+        log.info("%s: %s", name, e)  # anticipated: bad id, missing file...
+    else:
+        log.exception("%s failed", name)
+
+
+def tool(fn: Any) -> Any:
+    """@mcp.tool() that reports failures to the model. The SDK withholds the text of any
+    exception that isn't a ToolError, which turned every anticipated problem ("Workday
+    forms aren't auto-filled") into an unexplained error."""
+    if inspect.iscoroutinefunction(fn):
+        @functools.wraps(fn)
+        async def wrapper(*args: Any, **kwargs: Any) -> Any:
+            try:
+                return await fn(*args, **kwargs)
+            except ToolError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                _log_failure(fn.__name__, e)
+                raise ToolError(_explain(e)) from e
+    else:
+        @functools.wraps(fn)
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            try:
+                return fn(*args, **kwargs)
+            except ToolError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                _log_failure(fn.__name__, e)
+                raise ToolError(_explain(e)) from e
+    mcp.tool()(wrapper)
+    return wrapper
+
+
 def _require_profile() -> dict[str, Any]:
     p = db.get_profile()
     if not p:
@@ -83,7 +135,7 @@ def _require_job(job_id: str) -> dict[str, Any]:
 
 # ----------------------------------------------------------------- profile
 
-@mcp.tool()
+@tool
 def load_resume(path: str) -> dict[str, Any]:
     """Load a resume (.pdf, .docx, .txt, .md), parse it into a profile and store it.
 
@@ -114,7 +166,7 @@ def load_resume(path: str) -> dict[str, Any]:
             "resume_text": text[:6000]}
 
 
-@mcp.tool()
+@tool
 def find_resumes(folder: str | None = None, limit: int = 40) -> list[dict[str, Any]]:
     """List resume versions on disk (PDF/DOCX/TXT/MD with resume, résumé or CV in the
     name), newest first. Searches `folder`, or Downloads, Documents and Desktop.
@@ -150,14 +202,14 @@ def _version_key(p: Path) -> str:
     return f"{p.parent}/{stem.strip().lower()}{p.suffix.lower()}"
 
 
-@mcp.tool()
+@tool
 def get_profile() -> dict[str, Any]:
     """Return the stored candidate profile (without full resume text)."""
     p = _require_profile()
     return {k: v for k, v in p.items() if k != "resume_text"}
 
 
-@mcp.tool()
+@tool
 def update_profile(updates: dict[str, Any]) -> dict[str, Any]:
     """Merge fields into the profile.
 
@@ -165,7 +217,8 @@ def update_profile(updates: dict[str, Any]) -> dict[str, Any]:
     location, current_company, skills (list), desired_titles (list),
     desired_locations (list, e.g. ["new york", "san francisco"]), remote_ok (bool),
     exclude_keywords (list; drops jobs whose title/company contains them),
-    years_experience (number), work_authorization (str), requires_sponsorship (bool).
+    years_experience (number), graduation_date ('YYYY-MM', checked against
+    postings' graduation windows), work_authorization (str), requires_sponsorship (bool).
     """
     p = _require_profile()
     for k, v in updates.items():
@@ -178,7 +231,7 @@ def update_profile(updates: dict[str, Any]) -> dict[str, Any]:
 
 # ---------------------------------------------------------------- sources
 
-@mcp.tool()
+@tool
 async def find_company_boards(companies: list[str]) -> dict[str, Any]:
     """Probe Greenhouse, Lever and Ashby for each company's public job board.
 
@@ -192,7 +245,7 @@ async def find_company_boards(companies: list[str]) -> dict[str, Any]:
             for c, r in zip(companies, results)}
 
 
-@mcp.tool()
+@tool
 def add_companies(source: Source, tokens: list[str]) -> list[dict[str, str]]:
     """Add company boards to the watchlist. token = board slug, e.g. greenhouse 'stripe'
     (boards.greenhouse.io/stripe), lever 'palantir' (jobs.lever.co/palantir),
@@ -206,86 +259,170 @@ def _tokens(source: str, tokens: list[str]) -> list[str]:
     return [sources.workday_token(t) for t in tokens] if source == "workday" else tokens
 
 
-@mcp.tool()
+@tool
 def remove_companies(source: Source, tokens: list[str]) -> list[dict[str, str]]:
     """Remove company boards from the watchlist."""
     db.remove_companies(source, _tokens(source, tokens))
     return db.list_companies()
 
 
-@mcp.tool()
+@tool
 def list_companies() -> list[dict[str, str]]:
     """List watched company boards."""
     return db.list_companies()
 
 
-@mcp.tool()
+# A discovery run outlives the tool call that started it: Workday boards take minutes
+# (rate limits), longer than clients wait for a tool. Results are saved board by board.
+_discovery: dict[str, Any] = {}
+DISCOVER_WAIT_S = 25  # answer inline when a run finishes this fast
+
+
+def _discovery_report() -> dict[str, Any]:
+    d = _discovery
+    if not d:
+        return {"state": "never_run", "next": "Call discover_jobs."}
+    out = {k: v for k, v in d.items() if k != "task"}
+    out["elapsed_s"] = round((d.get("finished_ts") or time.monotonic()) - d["started_ts"])
+    out.pop("started_ts"), out.pop("finished_ts", None)
+    if d["state"] == "running":
+        out["pending_boards"] = [b for b in d["boards"] if b not in d["done_boards"]]
+        out["next"] = ("Still running; boards finished so far are already saved and rankable. "
+                       "Call discovery_status in a minute or so.")
+    out.pop("boards")
+    return out
+
+
+async def _run_discovery(boards: list[tuple[str, str]], profile: dict[str, Any],
+                         include_remotive: bool, remotive_queries: list[str] | None) -> None:
+    d = _discovery
+    # Workday boards are searched, not listed in full: big employers post thousands.
+    workday_queries = profile.get("desired_titles") or None
+    workday_known = {t: db.board_jobs("workday", t.split("/")[0]) for s, t in boards if s == "workday"}
+
+    async def save(source: str, token: str, jobs: list[dict[str, Any]]) -> None:
+        # skill extraction in upsert is CPU-bound; keep the event loop responsive
+        d["board_jobs"] += await asyncio.to_thread(db.upsert_jobs, jobs)
+        db.mark_inactive(source, token.split("/")[0] if source == "workday" else token,
+                         {j["id"] for j in jobs})
+        d["done_boards"].append(f"{source}:{token}")
+
+    try:
+        _, errors = await sources.fetch_boards(boards, workday_queries=workday_queries,
+                                               workday_known=workday_known, on_board=save)
+        d["errors"].update(errors)
+        d["done_boards"] += [b for b in errors if b not in d["done_boards"]]
+        if include_remotive:
+            queries = remotive_queries or profile.get("desired_titles") or []
+            async with sources.client() as c:
+                for q in queries:
+                    try:
+                        jobs = await sources.fetch_remotive(c, q)
+                        d["remotive_jobs"] += await asyncio.to_thread(db.upsert_jobs, jobs)
+                    except Exception as e:  # noqa: BLE001
+                        d["errors"][f"remotive:{q}"] = str(e)[:200]
+        d["state"] = "done"
+    except Exception as e:  # noqa: BLE001
+        log.exception("discovery failed")
+        d["state"], d["errors"]["run"] = "failed", _explain(e)
+    finally:
+        d["finished_ts"] = time.monotonic()
+
+
+@tool
 async def discover_jobs(include_remotive: bool = True,
                         remotive_queries: list[str] | None = None) -> dict[str, Any]:
     """Fetch current postings from every watched board (and optionally Remotive's
     remote-jobs feed, searched by your desired titles). Stores them locally and
     marks closed postings inactive. Run before rank_jobs.
 
-    Workday boards are searched by the first 3 desired titles (newest 40 each) and
-    rate-limited to 4 requests a minute, so each Workday board adds 1-2 minutes."""
+    Runs in the background: if it isn't finished within ~25 seconds this returns
+    state='running' with progress, and you check back with discovery_status. Each board
+    is saved as soon as it's fetched, so rank_jobs already sees finished boards.
+    Workday boards are searched by every desired title and rate-limited, so they take
+    about 2 minutes each (several run at once)."""
     boards = [(c["source"], c["token"]) for c in db.list_companies()]
-    profile = db.get_profile() or {}
-    # Workday boards are searched, not listed in full: big employers post thousands.
-    workday_queries = (profile.get("desired_titles") or [])[:3] or None
-    workday_known = {t: db.board_jobs("workday", t.split("/")[0]) for s, t in boards if s == "workday"}
-    results, errors = await sources.fetch_boards(boards, workday_queries=workday_queries,
-                                                 workday_known=workday_known)
-    total = 0
-    for (source, token), jobs in results.items():
-        # skill extraction in upsert is CPU-bound; keep the event loop responsive
-        total += await asyncio.to_thread(db.upsert_jobs, jobs)
-        company = token.split("/")[0] if source == "workday" else token
-        db.mark_inactive(source, company, {j["id"] for j in jobs})
+    if not boards and not include_remotive:
+        return {"state": "done", "board_jobs": 0,
+                "hint": "Watchlist is empty. Use find_company_boards + add_companies."}
+    if _discovery.get("state") == "running":
+        return {"already_running": True, **_discovery_report()}
+    _discovery.clear()
+    _discovery.update(state="running", started_ts=time.monotonic(),
+                      boards=[f"{s}:{t}" for s, t in boards], done_boards=[],
+                      board_jobs=0, remotive_jobs=0, errors={})
+    task = asyncio.create_task(_run_discovery(boards, db.get_profile() or {}, include_remotive,
+                                              remotive_queries))
+    _discovery["task"] = task  # keep a reference so the task isn't garbage-collected
+    await asyncio.wait({task}, timeout=DISCOVER_WAIT_S)
+    report = _discovery_report()
+    if not boards:
+        report["hint"] = "Watchlist is empty. Use find_company_boards + add_companies."
+    return report
 
-    remotive = 0
-    if include_remotive:
-        queries = remotive_queries or (profile.get("desired_titles") or [])[:3]
-        async with sources.client() as c:
-            for q in queries:
-                try:
-                    jobs = await sources.fetch_remotive(c, q)
-                    remotive += await asyncio.to_thread(db.upsert_jobs, jobs)
-                except Exception as e:  # noqa: BLE001
-                    errors[f"remotive:{q}"] = str(e)[:200]
 
-    if not boards and not remotive:
-        return {"jobs_fetched": 0, "hint": "Watchlist is empty. Use find_company_boards + add_companies."}
-    return {"boards_fetched": len(results), "board_jobs": total, "remotive_jobs": remotive,
-            "errors": errors}
+@tool
+def discovery_status() -> dict[str, Any]:
+    """Progress of the latest discover_jobs run: state (running/done/failed), boards
+    finished and pending, jobs saved so far, and per-board errors."""
+    return _discovery_report()
 
 
 # ---------------------------------------------------------------- ranking
 
-@mcp.tool()
+@tool
 def rank_jobs(limit: int = 20, min_score: float = 0, remote_only: bool = False,
               location_strict: bool = False, include_applied: bool = False,
-              applyable_only: bool = False) -> list[dict[str, Any]]:
+              applyable_only: bool = False, offset: int = 0, compact: bool | None = None,
+              title_contains: str | None = None,
+              company: str | None = None) -> list[dict[str, Any]]:
     """Rank stored jobs against the profile (0-100) with an explanation per job.
 
     location_strict drops jobs that don't match desired_locations (unless remote and
     remote_ok). applyable_only drops jobs open_application can't open (Remotive).
+    title_contains / company narrow the list (case-insensitive substring).
     Each result's apply_mode is 'auto' (form filled for you: Greenhouse/Lever/Ashby),
     'assisted' (Workday: opened for the user to complete) or 'manual' (external site).
+    Results carry notes on experience asked vs. yours and on graduation windows.
+
+    Paging: offset skips that many results. compact=true returns one short row per job
+    (no skill lists); it's the default when limit > 20 so big requests fit. Use get_job
+    for the full analysis of one posting.
     """
     profile = _require_profile()
-    jobs = db.active_jobs()
+    all_jobs = db.active_jobs()
+    jobs = all_jobs
+    if title_contains:
+        jobs = [j for j in jobs if title_contains.lower() in (j["title"] or "").lower()]
+    if company:
+        jobs = [j for j in jobs if company.lower() in (j.get("company") or "").lower()]
     if not include_applied:
         jobs = [j for j in jobs if j.get("application_status") not in DONE_STATUSES]
     if applyable_only:
         jobs = [j for j in jobs if _apply_mode(j["source"]) != "manual"]
-    ranked = matching.rank(jobs, profile, remote_only=remote_only, location_strict=location_strict)
+    ranked = matching.rank(jobs, profile, remote_only=remote_only, location_strict=location_strict,
+                           corpus=all_jobs)
     no_desc = {j["id"] for j in jobs if not j.get("description")}
     for r in ranked:
         r["apply_mode"] = _apply_mode(r["source"])
         if r["job_id"] in no_desc:
             # Scored on title and location only; get_job downloads the description.
             r["details_pending"] = True
-    return [r for r in ranked if r["score"] >= min_score][:limit]
+    page = [r for r in ranked if r["score"] >= min_score][max(offset, 0):max(offset, 0) + limit]
+    if compact if compact is not None else limit > 20:
+        page = [_compact(r) for r in page]
+    return page
+
+
+def _compact(r: dict[str, Any]) -> dict[str, Any]:
+    why = r["why"]
+    notes = [n for n in (why.get("seniority_note"), why.get("graduation_note")) if n]
+    row = {k: r[k] for k in ("job_id", "score", "title", "company", "location", "apply_mode")}
+    if notes:
+        row["notes"] = "; ".join(notes)
+    if r.get("details_pending"):
+        row["details_pending"] = True
+    return row
 
 
 def _apply_mode(source: str) -> str:
@@ -294,7 +431,7 @@ def _apply_mode(source: str) -> str:
     return "assisted" if source in sources.ASSISTED_SOURCES else "manual"
 
 
-@mcp.tool()
+@tool
 async def get_job(job_id: str, max_chars: int = 8000) -> dict[str, Any]:
     """Full job posting plus match analysis. Read this before writing a cover letter.
     For Workday postings this also downloads the description the first time."""
@@ -305,7 +442,8 @@ async def get_job(job_id: str, max_chars: int = 8000) -> dict[str, Any]:
             job = {**job, **await sources.fetch_workday_detail(c, job)}
         await asyncio.to_thread(db.upsert_jobs, [job])
         job = {**_require_job(job_id), "application_status": job.get("application_status")}
-    match = matching.rank([job], profile)
+    # Word weights come from all stored postings (one posting alone weighs shared words as 0).
+    match = await asyncio.to_thread(matching.rank, [job], profile, corpus=db.active_jobs())
     job["description"] = (job.get("description") or "")[:max_chars]
     job["match"] = match[0] if match else None
     job["applyable"] = job["source"] in sources.APPLYABLE_SOURCES
@@ -316,7 +454,7 @@ async def get_job(job_id: str, max_chars: int = 8000) -> dict[str, Any]:
 
 # ------------------------------------------------------------------ apply
 
-@mcp.tool()
+@tool
 async def open_application(job_id: str, resume_path: str | None = None) -> dict[str, Any]:
     """Open the job's application form in a visible browser and list its fields.
 
@@ -339,7 +477,8 @@ async def open_application(job_id: str, resume_path: str | None = None) -> dict[
                      "account or sign in, and verify their email if asked; they do this themselves "
                      "(never ask for or type their password, and don't read their email). Then call "
                      "wait_for_signin(job_id), repeating while it says it's still waiting. Once "
-                     "signed in, the wizard is: My Information, My Experience, Application "
+                     "signed in, call fill_application(job_id) to attach the resume on the "
+                     "Autofill with Resume step. The wizard is: My Information, My Experience, Application "
                      "Questions, Voluntary Disclosures, Review. Give the user answers to paste, "
                      "using only facts from the profile. When they submit, call "
                      "update_application(status='submitted')."),
@@ -354,37 +493,61 @@ async def open_application(job_id: str, resume_path: str | None = None) -> dict[
     return result
 
 
-@mcp.tool()
+@tool
 async def fill_application(job_id: str, answers: dict[str, Any] | None = None,
                            cover_letter: str | None = None, submit: bool = False,
-                           resume_path: str | None = None) -> dict[str, Any]:
-    """Fill the open application form: profile fields, resume upload, cover letter
-    (uploaded as .docx or pasted into a text box), and your `answers`
-    ({label_or_key: value}; for radio/select give the option text; true/false for Yes/No).
-    resume_path attaches a specific resume version (see find_resumes).
+                           resume_path: str | None = None,
+                           cover_letter_path: str | None = None) -> list[Any]:
+    """Fill the open application form: profile fields, resume upload, cover letter, and
+    your `answers` ({label_or_key: value}; for radio/select give the option text;
+    true/false for Yes/No). resume_path attaches a specific resume version (see
+    find_resumes).
+
+    Cover letter: cover_letter_path uploads the user's own file (.pdf/.docx/.txt) as is;
+    or pass cover_letter text and it's saved as a .docx named like the resume
+    ("JoshuaN_CoverLetter_<Company>.docx"). Text boxes get the letter's text either way.
+
+    Workday (apply_mode 'assisted'): attaches the resume on the current wizard step
+    (e.g. Autofill with Resume) and reports the step; the user completes the rest.
 
     submit=false (default) leaves the filled form open for the human to review and
     submit. Only set submit=true after the user explicitly approves this application.
-    Returns filled/failed/unanswered fields and a screenshot path.
+    Returns filled/failed/unanswered fields plus a screenshot of the form as an image.
     """
     job = _require_job(job_id)
+    profile = _profile_with_resume(resume_path)
     if job["source"] in sources.ASSISTED_SOURCES:
-        raise ValueError("Workday forms aren't auto-filled yet. Use open_application, let the user "
-                         "complete the wizard, then update_application(status='submitted').")
+        result = await applier.fill_assisted(job, profile)
+        return _with_screenshot(result)
     if job["source"] not in sources.APPLYABLE_SOURCES:
         raise ValueError("Not an applyable source; apply manually at " + str(job["apply_url"]))
+    if cover_letter_path:
+        cl = Path(cover_letter_path).expanduser().resolve()
+        if not cl.is_file() or cl.suffix.lower() not in RESUME_SUFFIXES:
+            raise ValueError(f"Not a cover letter file (.pdf/.docx/.doc/.txt/.md): {cl}")
+        cover_letter_path = str(cl)
     answers = answers or {}
-    profile = _profile_with_resume(resume_path)
-    result = await applier.fill_form(job, profile, answers, cover_letter, submit)
+    result = await applier.fill_form(job, profile, answers, cover_letter, submit,
+                                     cover_letter_path=cover_letter_path)
     status = "submitted" if result["submitted"] else "filled"
     db.upsert_application(job_id, status, source="tool", cover_letter=cover_letter, answers=answers,
                           resume_path=profile.get("resume_path"))
     result["status"] = status
     result["resume_attached"] = profile.get("resume_path")
-    return result
+    return _with_screenshot(result)
 
 
-@mcp.tool()
+def _with_screenshot(result: dict[str, Any]) -> list[Any]:
+    """The result as JSON plus the screenshot itself, so the model can check the form
+    without access to the files on this computer."""
+    out: list[Any] = [TextContent(type="text", text=json.dumps(result, indent=2, default=str))]
+    shot = result.get("screenshot")
+    if shot and Path(shot).is_file():
+        out.append(Image(path=shot))
+    return out
+
+
+@tool
 async def wait_for_signin(job_id: str, timeout_seconds: int = 90) -> dict[str, Any]:
     """Wait while the user creates a Workday account, verifies their email and signs in
     in the open application window. Watches the window only: it never reads the user's
@@ -396,7 +559,7 @@ async def wait_for_signin(job_id: str, timeout_seconds: int = 90) -> dict[str, A
     return await applier.wait_for_signin(job_id, min(max(timeout_seconds, 5), 300))
 
 
-@mcp.tool()
+@tool
 async def close_application(job_id: str) -> dict[str, Any]:
     """Close the browser tab for a job's application."""
     return {"closed": await applier.close_form(job_id)}
@@ -404,7 +567,7 @@ async def close_application(job_id: str) -> dict[str, Any]:
 
 # --------------------------------------------------------------- tracking
 
-@mcp.tool()
+@tool
 def update_application(job_id: str, status: Status, notes: str | None = None,
                        at: str | None = None, source: Literal["user", "email"] = "user",
                        evidence: str | None = None) -> dict[str, Any] | None:
@@ -421,7 +584,7 @@ def update_application(job_id: str, status: Status, notes: str | None = None,
     return {**(db.get_application(job_id) or {}), "result": result}
 
 
-@mcp.tool()
+@tool
 def log_application(company: str, title: str, status: Status = "submitted",
                     applied_on: str | None = None, url: str | None = None,
                     location: str | None = None, resume_path: str | None = None,
@@ -452,7 +615,7 @@ def _days_since(ts: str | None) -> int | None:
     return (datetime.now(timezone.utc) - t).days
 
 
-@mcp.tool()
+@tool
 def list_applications(status: str | None = None, company: str | None = None) -> list[dict[str, Any]]:
     """List tracked applications, newest activity first, optionally filtered by status
     or company. Each has applied_on, days_since_update, and follow_up=true when it's
@@ -460,12 +623,27 @@ def list_applications(status: str | None = None, company: str | None = None) -> 
     out = []
     for a in db.list_applications(status, company):
         days = _days_since(a["updated_at"])
-        out.append({**a, "applied_on": (a["created_at"] or "")[:10], "days_since_update": days,
+        applied_at = a.pop("applied_at")
+        out.append({**a, "applied_on": _local_date(applied_at), "days_since_update": days,
                     "follow_up": a["status"] == "submitted" and (days or 0) >= FOLLOW_UP_DAYS})
     return out
 
 
-@mcp.tool()
+def _local_date(ts: str | None) -> str | None:
+    """The user's local calendar date of a stored timestamp (stored in UTC: an evening
+    in Houston is already tomorrow in UTC). Bare dates are kept as given."""
+    if not ts:
+        return None
+    try:
+        t = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError:
+        return ts[:10]
+    if t.tzinfo is None:
+        return t.date().isoformat()
+    return t.astimezone().date().isoformat()
+
+
+@tool
 def application_history(job_id: str) -> dict[str, Any]:
     """Every status change for one application, oldest first, with its date, source and
     evidence (events marked applied=false were ignored as backwards moves)."""
@@ -473,7 +651,7 @@ def application_history(job_id: str) -> dict[str, Any]:
     return {"application": db.get_application(job_id), "events": db.application_events(job_id)}
 
 
-@mcp.tool()
+@tool
 def application_summary() -> dict[str, Any]:
     """Pipeline overview: counts by status, how many applications got any response,
     and the ones due a follow-up."""
@@ -554,7 +732,7 @@ date, and "gmail:<message id> | <subject>" as evidence; don't copy message bodie
 """
 
 
-@mcp.tool()
+@tool
 def email_sync_instructions(since: str | None = None) -> str:
     """Step-by-step instructions for updating the application tracker from the user's
     email (read-only). Call this, then follow the instructions: it's how a scheduled

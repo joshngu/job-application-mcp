@@ -514,3 +514,16 @@ def test_wait_for_workday_signin():
                 await browser.close()
 
     asyncio.run(run())
+
+
+def test_state_abbreviation_matches_state_preference():
+    prof = {"desired_locations": ["houston", "texas"], "remote_ok": True}
+    assert matching._location_score({"location": "Dallas, TX"}, prof) == 1.0
+    assert matching._location_score({"location": "Omaha, NE"}, prof) == 0.0
+
+
+def test_big_experience_gap_is_penalised_harder():
+    junior = {"title": "Engineer", "description": "Requires 10+ years of experience."}
+    near = {"title": "Engineer", "description": "Requires 3+ years of experience."}
+    assert matching._seniority_factor(junior, 1.2)[0] == 0.3
+    assert matching._seniority_factor(near, 1.2)[0] == 0.82

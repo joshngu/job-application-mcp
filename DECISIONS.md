@@ -186,14 +186,78 @@ These came with the initial commit (`a372b00`). The reasons are the ones the REA
 
 ### D21: Back-fill applications from email since August
 - **Why:** Stated as "Backfill should go since August."
-- **What changed:** The email sync defaults to searching from 2026/08/01.
-- **Status:** Open. The first back-fill run was blocked because the Gmail connector needed signing in again.
+- **What changed:** The email sync defaults to searching from 2026/08/01. You then asked for it to be run for you ("Just run them back from manually for me"). The run logged 36 applications: 18 submitted with no reply, 6 assessments or video interviews, and 12 rejected. A few emails that don't name a role were skipped, and two applications are recorded as "Unknown role" (Goldman Sachs, Citi).
+- **Status:** Done.
+
+### D22: Sync applications from email daily with a scheduled task in the desktop app
+- **Why:** Not stated directly. You asked why the daily sync wasn't set up yet, then created it yourself as "daily sync" at 8:00 AM.
+- **What changed:** A model can't start an MCP prompt by itself, so the sync instructions are also exposed as the `email_sync_instructions` tool (`36a35dd`). The task has to be a Claude Code task (Repository: `job-application-mcp`) with "Require this computer" on, so it can reach the local server and tracker.
+- **Status:** In place on your side. The first run hasn't been checked yet.
+
+### D23: Keep applying from the current watchlist
+- **Why:** Stated as "let's continue applying."
+- **What changed:** Ranking the watchlist against your real profile showed senior and overseas roles near the top, so the ranking was fixed:
+  - A big experience gap now lowers a job's score sharply.
+  - "Staff" and "chief" were added to your exclusions.
+  - More countries are recognised in "Remote <country>".
+  - "Dallas, TX" now matches a "texas" preference.
+  - R was added to your profile skills, since it's on your resume.
+
+  After the fixes, the Dallas Fed Research Analyst role is the only strong fit. It needs economics coursework and multivariable calculus, which you haven't confirmed yet.
+- **Status:** Ranking fixes built and tested, not yet committed. The Dallas Fed application is waiting on your answers.
+
+### D24: Move day-to-day work to the Claude desktop app
+- **Why:** Stated as "I'm going to move this work onto the Claude desktop app."
+- **Thinking:** The desktop app has the Gmail connection, the daily scheduled sync, and the visible browser for reviewing forms. It shares the same tracker and profile (`~/.job-mcp/`) as Claude Code.
+- **Status:** In place.
+
+### D25: Fix the problems found while applying from the desktop app
+- **Why:** You pasted a list of problems from a desktop-app session, worst first, with a suggested fix for most of them. No other reasoning was stated.
+- **Thinking:** Each item was fixed as follows (choices Claude made where the list didn't say how):
+  - **Errors:**
+    - Every tool now reports its real error message. The MCP library hides the text of any error that isn't a `ToolError`, which is why the Workday fill showed nothing.
+  - **Workday:**
+    - `fill_application` attaches the resume on the current wizard step, such as Autofill with Resume. It returns the step and a screenshot.
+    - The user still completes the wizard. This doesn't settle the open question about automatic Workday filling.
+  - **Discovery:**
+    - `discover_jobs` runs in the background and saves each board as it finishes.
+    - It answers within about 25 seconds. `discovery_status` shows progress after that.
+    - Workday and Remotive search every desired title. Workday is capped at 8 requests per board to stay under its rate limit.
+  - **Cover letters:**
+    - `cover_letter_path` attaches your own file.
+    - Generated letters are named after the resume, for example `JoshuaN_CoverLetter_<Company>.docx`.
+    - Cover letter fields are no longer listed as auto-filled. Without a letter they're reported as skipped.
+  - **Tracking:**
+    - `applied_on` is set only once an application is submitted (or a later status arrives).
+    - It uses your local date rather than UTC.
+  - **Ranking:**
+    - The experience check reads the whole posting, not just the first 4,000 characters, and understands en dashes.
+    - It takes the largest required figure and ignores "preferred" ones.
+    - It adds a note even when you're within a year of the requirement.
+    - The text score is no longer 0.0 for single postings: it now uses all stored postings for word weights.
+  - **Profile:**
+    - The resume's graduation date (Spring 2027, stored as 2027-05) is in the profile.
+    - Postings with a graduation window get a note, and are scored down by half if 2027 is outside it.
+  - **Locations:**
+    - Major cities listed without a state ("Austin") now match a state preference.
+    - Location preferences match whole words.
+  - **Form filling:**
+    - An exact city ("Houston, Texas") beats a longer one ("South Houston").
+    - The screenshot comes back as an image.
+  - **Ranking output:**
+    - `rank_jobs` returns compact rows above 20 results.
+    - It takes `offset`, `title_contains` and `company`.
+- **Status:** Built and tested (64 tests), not yet committed.
 
 ---
 
 ## Open questions
 
 Not yet decided. Each needs your call.
+
+- **Dallas Fed Research Analyst:** have you taken economics coursework and multivariable calculus?
+- **Watchlist:** add employers that hire new grads (investment offices, energy trading, bank analyst programs, tech and data in Texas)? Which focus?
+- **Unknown roles:** which Goldman Sachs and Citi roles were the back-filled applications for?
 
 - **Automatic Workday filling:** build it against a real Workday account you create (submission off), or keep Workday assisted?
 - **Old branch:** delete `workday-resume-versions-fixes`, now that it's merged into `main`?

@@ -306,7 +306,11 @@ def _option_matches(options: list[str], value: str) -> list[str]:
     for v in vs:
         hits = [o for o in options if (no := _norm(o)) and (v in no or (len(no) > 3 and no in v))]
         if hits:
-            return list(dict.fromkeys(hits))
+            hits = list(dict.fromkeys(hits))
+            # "Houston, Texas, United States" over "South Houston, Texas, ...": an option
+            # that starts with the value beats ones that merely contain it.
+            starts = [o for o in hits if _norm(o).startswith(v)]
+            return starts if len(starts) == 1 else hits
     return []
 
 
@@ -500,14 +504,28 @@ def _failure(f: dict[str, Any], value: Any) -> dict[str, Any]:
     return out
 
 
-def _write_cover_letter(job: dict[str, Any], text: str) -> Path:
+def cover_letter_name(job: dict[str, Any], profile: dict[str, Any]) -> str:
+    """File name recruiters see, in the style of the resume's: 'JoshuaN_Resume (12).pdf'
+    -> 'JoshuaN_CoverLetter_Drweng.docx'."""
+    stem = re.sub(r"(\s*\(\d+\))+$", "", Path(profile.get("resume_path") or "").stem).strip()
+    if re.search(r"r[eé]sum[eé]|\bcv\b", stem, re.I) and stem.lower() not in ("resume", "cv"):
+        base = re.sub(r"r[eé]sum[eé]|\bcv\b", "CoverLetter", stem, count=1, flags=re.I)
+    else:
+        first, last = profile.get("first_name") or "", profile.get("last_name") or ""
+        base = f"{first}{last[:1]}_CoverLetter" if first else "CoverLetter"
+    company = re.sub(r"[^\w]+", "", (job.get("company") or "").title()) or "Company"
+    base = re.sub(r"[^\w-]+", "_", base).strip("_")
+    return f"{base}_{company}.docx"
+
+
+def _write_cover_letter(job: dict[str, Any], text: str, profile: dict[str, Any]) -> Path:
     import docx
     d = docx.Document()
     for para in text.strip().split("\n\n"):
         d.add_paragraph(para.strip())
     out = db.data_dir() / "cover_letters"
     out.mkdir(exist_ok=True)
-    p = out / (re.sub(r"[^\w-]", "_", job["id"]) + ".docx")
+    p = out / cover_letter_name(job, profile)
     d.save(p)
     return p
 
@@ -519,8 +537,10 @@ def _public_fields(fields: list[dict[str, Any]], profile: dict[str, Any]) -> lis
         item = {"key": f["key"], "label": f["label"], "kind": f["kind"], "required": f["required"]}
         if f.get("options"):
             item["options"] = [o["label"] if isinstance(o, dict) else o for o in f["options"]][:40]
-        if std:
-            item["auto"] = std if val is None and std.startswith("cover") else f"{std}={val!r}"
+        if std and std.startswith("cover"):
+            item["cover_letter"] = True  # filled only when a letter is passed to fill_application
+        elif std:
+            item["auto"] = f"{std}={val!r}"
         out.append(item)
     return out
 
@@ -545,11 +565,17 @@ async def open_form(job: dict[str, Any], profile: dict[str, Any]) -> dict[str, A
         fields = await page.evaluate(_ENUMERATE_JS)
         _sessions[job["id"]] = Session(page, job, fields)
     pub = _public_fields(fields, profile)
-    return {
+    out = {
         "job_id": job["id"], "url": page.url, "field_count": len(pub),
-        "needs_answers": [f for f in pub if "auto" not in f],
+        "needs_answers": [f for f in pub if "auto" not in f and not f.get("cover_letter")],
         "auto_filled": [f for f in pub if "auto" in f],
     }
+    cover = [f for f in pub if f.get("cover_letter")]
+    if cover:
+        out["cover_letter_fields"] = cover
+        out["cover_letter_note"] = ("Filled only if you pass cover_letter (text) or "
+                                    "cover_letter_path (the user's own file) to fill_application.")
+    return out
 
 
 # Where a Workday application is: the wizard's active step, and whether a sign-in,
@@ -622,15 +648,73 @@ async def open_assisted(job: dict[str, Any]) -> str:
         return page.url
 
 
+async def _screenshot(page: Any, job: dict[str, Any]) -> Path:
+    """Full-page JPEG, small enough to hand back to the model inline."""
+    shots = db.data_dir() / "screenshots"
+    shots.mkdir(exist_ok=True)
+    shot = shots / (re.sub(r"[^\w-]", "_", job["id"]) + ".jpg")
+    await page.screenshot(path=str(shot), full_page=True, type="jpeg", quality=60)
+    return shot
+
+
+async def fill_assisted(job: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
+    """Workday: the user drives the wizard; this attaches the resume where the current
+    step asks for one (Autofill with Resume, My Experience) and reports where things are.
+    It never clicks Next or Submit."""
+    sess = _sessions.get(job["id"])
+    if not sess or sess.page.is_closed():
+        return {"supported": "partial", "uploaded": None,
+                "next": "The application window is closed. Call open_application first."}
+    page = sess.page
+    try:
+        state = await page.evaluate(_WORKDAY_STATE_JS)
+    except Exception:  # noqa: BLE001 - mid-navigation
+        state = {}
+    if not _signed_in(state) and not state.get("start_page"):
+        return {"supported": "partial", "uploaded": None, "step": state.get("step"),
+                "next": "Not signed in yet. Call wait_for_signin until the user is in."}
+    resume = profile.get("resume_path")
+    uploaded, note = None, None
+    inputs = page.locator("input[type=file]")
+    step_key = f"workday:{state.get('step')}"
+    if not resume:
+        note = "No resume on file; call load_resume."
+    elif sess.uploaded.get(step_key) == resume:
+        uploaded, note = Path(resume).name, "already attached on this step"
+    elif await inputs.count():
+        await inputs.first.set_input_files(resume, timeout=10000)  # works on hidden inputs
+        sess.uploaded[step_key] = resume
+        uploaded = Path(resume).name
+        await _settle_resume_parse(page)
+    else:
+        note = "This step has no file upload."
+    shot = await _screenshot(page, job)
+    return {
+        "supported": "partial", "step": state.get("step"), "uploaded": uploaded, "note": note,
+        "screenshot": str(shot),
+        "next": ("Workday's wizard is completed by the user: this tool only attaches the resume. "
+                 "Have the user check what Workday read from it, press Save and Continue, and use "
+                 "the profile to tell them what to enter on each step. After they submit, call "
+                 "update_application(status='submitted')."),
+    }
+
+
 async def fill_form(job: dict[str, Any], profile: dict[str, Any], answers: dict[str, Any],
-                    cover_letter: str | None, submit: bool) -> dict[str, Any]:
+                    cover_letter: str | None, submit: bool,
+                    cover_letter_path: str | None = None) -> dict[str, Any]:
     sess = _sessions.get(job["id"])
     if not sess or sess.page.is_closed():
         await open_form(job, profile)
         sess = _sessions[job["id"]]
     page = sess.page
-    filled, failed, unanswered_required = [], [], []
-    cover_file = _write_cover_letter(job, cover_letter) if cover_letter else None
+    filled, failed, unanswered_required, skipped = [], [], [], []
+    if cover_letter_path:
+        # The user's own file: uploaded as is, and its text used for paste-in boxes.
+        from .resume import extract_text
+        cover_file = Path(cover_letter_path)
+        cover_letter = cover_letter or extract_text(cover_file)
+    else:
+        cover_file = _write_cover_letter(job, cover_letter, profile) if cover_letter else None
 
     # Files first, then let the site finish reading the resume before typing anything.
     ordered = sorted(sess.fields, key=lambda f: f["kind"] != "file")
@@ -652,6 +736,8 @@ async def fill_form(job: dict[str, Any], profile: dict[str, Any], answers: dict[
         if value in (None, ""):
             if f["required"]:
                 unanswered_required.append(f["label"])
+            elif std and std.startswith("cover"):
+                skipped.append({"field": f["label"], "reason": "no cover letter supplied"})
             continue
         if f["kind"] == "file" and sess.uploaded.get(f["key"]) == str(value):
             # ATS widgets swap the file input for a "name.pdf  x" chip after upload, so a
@@ -682,16 +768,15 @@ async def fill_form(job: dict[str, Any], profile: dict[str, Any], answers: dict[
     set_by_site = [{"field": labels[k], "value": v} for k, v in await page.evaluate(_VALUES_JS)
                    if k in labels and k not in filled_keys]
 
-    shots = db.data_dir() / "screenshots"
-    shots.mkdir(exist_ok=True)
-    shot = shots / (re.sub(r"[^\w-]", "_", job["id"]) + ".png")
-    await page.screenshot(path=str(shot), full_page=True)
+    shot = await _screenshot(page, job)
 
     result: dict[str, Any] = {
         "filled": filled, "failed": failed, "unanswered_required": unanswered_required,
         "screenshot": str(shot), "cover_letter_file": str(cover_file) if cover_file else None,
         "submitted": False,
     }
+    if skipped:
+        result["skipped"] = skipped
     if set_by_site:
         # Not from the profile or answers: check each with the user, and overwrite or
         # clear wrong ones by answering those fields.
